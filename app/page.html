@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LogScope — Observability Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0b0e14; --panel:#141922; --border:#232a36; --fg:#e6e9ef; --muted:#8a93a6;
+          --info:#4f8cff; --warn:#f5a623; --error:#ff5c5c; --accent:#6ee7b7; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; }
+  header h1 { font-size:18px; margin:0; } header .dot { width:9px;height:9px;border-radius:50%;background:var(--accent); box-shadow:0 0 10px var(--accent);}
+  .wrap { padding:24px; max-width:1200px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:20px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .card .k { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .card .v { font-size:26px; font-weight:700; margin-top:4px; }
+  .card.err .v { color:var(--error); }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:20px; }
+  .panel h2 { font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:0 0 12px; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; align-items:center; }
+  input, select { background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:13px; }
+  input[type=text]{ flex:1; min-width:200px; }
+  label { color:var(--muted); font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th { text-align:left; color:var(--muted); font-weight:600; padding:8px; border-bottom:1px solid var(--border); position:sticky; top:0; background:var(--panel); }
+  td { padding:7px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  .lvl { font-weight:700; text-transform:uppercase; font-size:10.5px; padding:2px 7px; border-radius:6px; }
+  .lvl.info{color:var(--info);background:rgba(79,140,255,.12);} .lvl.debug{color:var(--muted);background:rgba(138,147,166,.12);}
+  .lvl.warn{color:var(--warn);background:rgba(245,166,35,.12);} .lvl.error{color:var(--error);background:rgba(255,92,92,.12);}
+  .svc { color:var(--accent); } .ts { color:var(--muted); white-space:nowrap; } .tid { color:var(--muted); font-family:ui-monospace,monospace; font-size:11px; }
+  .msg { color:var(--fg); }
+  .tablewrap { max-height:440px; overflow:auto; }
+  .charts { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+  @media (max-width:820px){ .cards{grid-template-columns:repeat(2,1fr);} .charts{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+<header><span class="dot"></span><h1>LogScope</h1><span style="color:var(--muted)">self-hosted observability pipeline</span></header>
+<div class="wrap">
+  <div class="cards">
+    <div class="card"><div class="k">Logs (window)</div><div class="v" id="c-total">–</div></div>
+    <div class="card err"><div class="k">Errors (window)</div><div class="v" id="c-errors">–</div></div>
+    <div class="card"><div class="k">Error rate</div><div class="v" id="c-rate">–</div></div>
+    <div class="card"><div class="k">Buffer depth</div><div class="v" id="c-buffer">–</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="controls">
+      <label>Range
+        <select id="range">
+          <option value="5m">5m</option><option value="15m" selected>15m</option>
+          <option value="1h">1h</option><option value="24h">24h</option>
+        </select>
+      </label>
+    </div>
+    <div class="charts">
+      <div><h2>Log volume</h2><canvas id="volume" height="140"></canvas></div>
+      <div><h2>Error rate</h2><canvas id="errrate" height="140"></canvas></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Log explorer</h2>
+    <div class="controls">
+      <input type="text" id="q" placeholder="Full-text search (e.g. timeout, payment declined)" />
+      <select id="service"><option value="">all services</option></select>
+      <select id="level"><option value="">all levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select>
+    </div>
+    <div class="tablewrap">
+      <table><thead><tr><th>Time</th><th>Service</th><th>Level</th><th>Message</th><th>Trace</th></tr></thead>
+      <tbody id="rows"></tbody></table>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let volChart, errChart;
+
+function mkChart(ctx, color) {
+  return new Chart(ctx, {
+    type: "line",
+    data: { labels: [], datasets: [{ data: [], borderColor: color, backgroundColor: color+"22", fill:true, tension:.3, pointRadius:0, borderWidth:2 }] },
+    options: { responsive:true, animation:false, plugins:{legend:{display:false}}, scales:{
+      x:{ ticks:{ color:"#8a93a6", maxTicksLimit:6 }, grid:{ color:"#1c2230" } },
+      y:{ beginAtZero:true, ticks:{ color:"#8a93a6" }, grid:{ color:"#1c2230" } } } }
+  });
+}
+
+async function loadStats() {
+  const r = await fetch(`/api/stats?range=${$("range").value}`); const s = await r.json();
+  const buckets = s.buckets || [];
+  const labels = buckets.map(b => new Date(b.time).toLocaleTimeString());
+  const total = buckets.reduce((a,b)=>a+b.total,0);
+  const errors = buckets.reduce((a,b)=>a+b.errors,0);
+  $("c-total").textContent = total.toLocaleString();
+  $("c-errors").textContent = errors.toLocaleString();
+  $("c-rate").textContent = total ? ((errors/total*100).toFixed(1)+"%") : "0%";
+  $("c-buffer").textContent = (s.bufferDepth||0).toLocaleString();
+  volChart.data.labels = labels; volChart.data.datasets[0].data = buckets.map(b=>b.total); volChart.update();
+  errChart.data.labels = labels; errChart.data.datasets[0].data = buckets.map(b=> b.total ? +(b.errors/b.total*100).toFixed(1):0); errChart.update();
+}
+
+function esc(s){ return (s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+
+async function loadLogs() {
+  const p = new URLSearchParams({ range:$("range").value, q:$("q").value, service:$("service").value, level:$("level").value, limit:"150" });
+  const r = await fetch("/api/search?"+p); const rows = await r.json();
+  $("rows").innerHTML = rows.map(x => `<tr>
+    <td class="ts">${new Date(x.time).toLocaleTimeString()}</td>
+    <td class="svc">${esc(x.service)}</td>
+    <td><span class="lvl ${x.level}">${x.level}</span></td>
+    <td class="msg">${esc(x.message)}</td>
+    <td class="tid">${esc(x.trace_id||"")}</td></tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted);padding:20px;text-align:center">No matching logs</td></tr>`;
+}
+
+async function loadServices() {
+  const r = await fetch("/api/services"); const svcs = await r.json();
+  const sel = $("service"); const cur = sel.value;
+  sel.innerHTML = `<option value="">all services</option>` + svcs.map(s=>`<option ${s===cur?"selected":""}>${esc(s)}</option>`).join("");
+}
+
+function refresh(){ loadStats(); loadLogs(); }
+volChart = mkChart($("volume"), "#4f8cff");
+errChart = mkChart($("errrate"), "#ff5c5c");
+["q","service","level","range"].forEach(id => $(id).addEventListener("input", refresh));
+loadServices(); refresh();
+setInterval(()=>{ loadStats(); loadServices(); }, 3000);
+setInterval(loadLogs, 5000);
+</script>
+</body>
+</html>

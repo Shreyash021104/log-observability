@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# App
+logs/*.log
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Demo intermediates
+docs/raw/

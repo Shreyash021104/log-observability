@@ -1,0 +1,21 @@
+[project]
+name = "logpipe"
+version = "1.0.0"
+description = "Self-hosted log aggregation & observability pipeline: agents → Redis Streams → indexer → Postgres full-text search → dashboard + alerting."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "psycopg[binary]",
+    "psycopg_pool",
+    "redis",
+    "httpx",
+    "pydantic",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

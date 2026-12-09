@@ -1,6 +1,6 @@
 [project]
 name = "logpipe"
-version = "1.0.0"
+version = "1.1.0"
 description = "Self-hosted log aggregation & observability pipeline: agents → Redis Streams → indexer → Postgres full-text search → dashboard + alerting."
 requires-python = ">=3.11"
 dependencies = [

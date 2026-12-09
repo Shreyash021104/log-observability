@@ -11,6 +11,54 @@ spikes.
   <em>Live log volume & error-rate charts, full-text log explorer, and a threshold alert firing on a deliberate error spike. (<a href="docs/demo.mp4">full-quality video</a>)</em>
 </p>
 
+## Alert on any search
+
+Turn any log search into an alert. Type a search in the log explorer, press
+**Alert on this search**, pick a threshold and window, and optionally paste a
+Slack or Discord webhook. The alerter checks every rule every 15 seconds and
+keeps a history of everything that fired.
+
+<p align="center">
+  <img src="docs/alert-rules.png" alt="Alert rules panel: two rules with live match counts, and a recent alerts list" width="100%" />
+  <br>
+  <em>Real screenshot from a local run: a "payment timeout" rule fired once and then stayed quiet during its cooldown, even though matches kept rising.</em>
+</p>
+
+Same thing from the API:
+
+```bash
+curl -X POST localhost:8080/api/alerts/rules -H 'Content-Type: application/json' -d '{
+  "name": "Checkout payment timeouts",
+  "query": "payment timeout",
+  "service": "checkout",
+  "level": "error",
+  "threshold": 25,
+  "window_seconds": 300,
+  "webhook": "https://hooks.slack.com/services/..."
+}'
+curl localhost:8080/api/alerts/rules     # rules with their live count
+curl localhost:8080/api/alerts/events    # alert history
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/alerts/rules` | List rules with `current_count` in their window |
+| `POST /api/alerts/rules` | Create a rule (`query` uses web-search syntax: `"exact phrase"`, `-exclude`, `or`) |
+| `PATCH /api/alerts/rules/{id}` | Change any field, for example `{"enabled": false}` to pause |
+| `DELETE /api/alerts/rules/{id}` | Delete a rule (its history is kept) |
+| `GET /api/alerts/events` | Recent fired alerts, newest first |
+
+Notes:
+
+- A rule fires when matches in its window reach the threshold, then stays quiet
+  for one window (cooldown). The cooldown is stored in Postgres, so restarting the
+  alerter does not page you twice for the same incident.
+- Webhook URLs are secrets, so the API never returns them, only the host name.
+- Set `LOGSCOPE_ADMIN_TOKEN` and every rule change needs
+  `Authorization: Bearer <token>` (the dashboard asks for it once).
+- The original env-configured rule (`ALERT_THRESHOLD` errors in
+  `ALERT_WINDOW_SECONDS`) still runs as the built-in rule and shows up in history.
+
 ## The problem this is built around
 
 Observability tooling is something every engineer uses daily and almost none have built.
@@ -31,6 +79,17 @@ you hit the real constraints this project is designed around:
 4. **Alerts must be timely but not spammy.** A worker runs a windowed aggregation
    ("errors in the last 5 min") on a schedule and fires a webhook past a threshold — with a
    **cooldown** so one incident doesn't produce a hundred alerts.
+
+### The agent does not lose lines
+
+The shipping agent only moves past a line after the ingest API accepted it. If
+the API is down it keeps the batch and retries with backoff (up to 30s), stops
+reading while it waits (the unread lines stay safely in the log file), and saves
+its position per file in `logs/.agent-offsets.json`, so a restart picks up where
+it left off. In a local test with a 6 second ingest outage and an agent restart,
+every line written after the agent first started reached Postgres, with no
+duplicates. Level names are normalized (`ERROR`, `Warning`, `fatal` become
+`error`/`warn`), and one malformed line no longer rejects a whole batch.
 
 ## Architecture
 
@@ -113,7 +172,10 @@ python scripts/migrate.py
 python -m pytest -q
 ```
 
-They cover: alert threshold+cooldown logic (unit), ingest parsing of JSON arrays and NDJSON
+They cover: custom alert rules (search/service/level matching, firing, persisted
+cooldown, paused rules, history), the alert rules HTTP API (validation, admin token,
+webhook masking), agent delivery (retry, backoff, offsets, restart resume, partial
+lines, rotation), level normalization, alert threshold+cooldown logic (unit), ingest parsing of JSON arrays and NDJSON
 (unit), Postgres full-text search / level filtering / error-count / time-bucket aggregation
 (integration), and the end-to-end path — a log published to the stream is drained by the
 indexer into Postgres and becomes searchable, then a second drain finds nothing (acked).

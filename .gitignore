@@ -15,3 +15,5 @@ logs/*.log
 
 # Demo intermediates
 docs/raw/
+logs/.agent-offsets.json*
+dump.rdb

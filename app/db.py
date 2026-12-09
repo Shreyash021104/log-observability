@@ -27,7 +27,61 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_search_idx  ON logs USING GIN (search);
 CREATE INDEX IF NOT EXISTS logs_ts_idx      ON logs (ts DESC);
 CREATE INDEX IF NOT EXISTS logs_svc_lvl_idx ON logs (service, level, ts DESC);
+
+-- User-defined alert rules: "fire when >= threshold logs matching this search
+-- show up within window_seconds". last_fired_at lives in the database so the
+-- cooldown survives an alerter restart (no duplicate page after a deploy).
+CREATE TABLE IF NOT EXISTS alert_rules (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name           text NOT NULL,
+  query          text NOT NULL DEFAULT '',
+  service        text NOT NULL DEFAULT '',
+  level          text NOT NULL DEFAULT '',
+  threshold      integer NOT NULL CHECK (threshold > 0),
+  window_seconds integer NOT NULL CHECK (window_seconds BETWEEN 60 AND 86400),
+  webhook        text NOT NULL DEFAULT '',
+  enabled        boolean NOT NULL DEFAULT true,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  last_fired_at  timestamptz
+);
+
+-- Every alert that fired, so "what paged us last night?" has an answer.
+-- rule_id is NULL for the built-in env-configured error-spike rule.
+CREATE TABLE IF NOT EXISTS alert_events (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  rule_id        bigint REFERENCES alert_rules(id) ON DELETE SET NULL,
+  rule_name      text NOT NULL,
+  count          integer NOT NULL,
+  threshold      integer NOT NULL,
+  window_seconds integer NOT NULL,
+  delivery       text NOT NULL,
+  fired_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS alert_events_fired_idx ON alert_events (fired_at DESC);
 """
+
+RULE_COLUMNS = (
+    "id, name, query, service, level, threshold, window_seconds, webhook, "
+    "enabled, created_at, last_fired_at"
+)
+# Fields a client may set when creating or editing a rule.
+RULE_FIELDS = ("name", "query", "service", "level", "threshold", "window_seconds", "webhook", "enabled")
+
+
+def _rule_row(r) -> dict:
+    return {
+        "id": r[0],
+        "name": r[1],
+        "query": r[2],
+        "service": r[3],
+        "level": r[4],
+        "threshold": r[5],
+        "window_seconds": r[6],
+        "webhook": r[7],
+        "enabled": r[8],
+        "created_at": r[9].isoformat(),
+        "last_fired_at": r[10].isoformat() if r[10] else None,
+    }
 
 
 class Store:
@@ -86,13 +140,115 @@ class Store:
             ]
 
     def error_count(self, since: datetime) -> int:
-        """How many error-level logs since a given time — the alert query."""
+        """How many error-level logs since a given time — the built-in alert query."""
+        return self.count_matching(since, level="error")
+
+    def count_matching(
+        self, since: datetime, query: str = "", service: str = "", level: str = ""
+    ) -> int:
+        """How many logs since `since` match a search (same semantics as the
+        log explorer). This is what every alert rule evaluates."""
+        sql = ["SELECT count(*) FROM logs WHERE ts >= %s"]
+        args: list = [since]
+        if query:
+            sql.append("AND search @@ websearch_to_tsquery('english', %s)")
+            args.append(query)
+        if service:
+            sql.append("AND service = %s")
+            args.append(service)
+        if level:
+            sql.append("AND level = %s")
+            args.append(level)
         with self.pool.connection() as conn:
-            cur = conn.execute(
-                "SELECT count(*) FROM logs WHERE level = 'error' AND ts >= %s",
-                (since,),
+            return conn.execute(" ".join(sql), args).fetchone()[0]
+
+    # ---- alert rules ---------------------------------------------------
+
+    def create_rule(self, rule: dict) -> dict:
+        cols = [c for c in RULE_FIELDS if c in rule]
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"INSERT INTO alert_rules ({', '.join(cols)}) "
+                f"VALUES ({', '.join(['%s'] * len(cols))}) RETURNING {RULE_COLUMNS}",
+                [rule[c] for c in cols],
+            ).fetchone()
+        return _rule_row(r)
+
+    def list_rules(self, enabled_only: bool = False) -> list[dict]:
+        where = "WHERE enabled" if enabled_only else ""
+        with self.pool.connection() as conn:
+            cur = conn.execute(f"SELECT {RULE_COLUMNS} FROM alert_rules {where} ORDER BY id")
+            return [_rule_row(r) for r in cur.fetchall()]
+
+    def get_rule(self, rule_id: int) -> Optional[dict]:
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"SELECT {RULE_COLUMNS} FROM alert_rules WHERE id = %s", (rule_id,)
+            ).fetchone()
+        return _rule_row(r) if r else None
+
+    def update_rule(self, rule_id: int, changes: dict) -> Optional[dict]:
+        cols = [c for c in RULE_FIELDS if c in changes]
+        if not cols:
+            return self.get_rule(rule_id)
+        sets = ", ".join(f"{c} = %s" for c in cols)
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"UPDATE alert_rules SET {sets} WHERE id = %s RETURNING {RULE_COLUMNS}",
+                [changes[c] for c in cols] + [rule_id],
+            ).fetchone()
+        return _rule_row(r) if r else None
+
+    def delete_rule(self, rule_id: int) -> bool:
+        with self.pool.connection() as conn:
+            cur = conn.execute("DELETE FROM alert_rules WHERE id = %s", (rule_id,))
+            return cur.rowcount > 0
+
+    def mark_rule_fired(self, rule_id: int, at: datetime) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE alert_rules SET last_fired_at = %s WHERE id = %s", (at, rule_id))
+
+    def record_alert(
+        self,
+        rule_id: Optional[int],
+        rule_name: str,
+        count: int,
+        threshold: int,
+        window_seconds: int,
+        delivery: str,
+        at: datetime,
+    ) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                """INSERT INTO alert_events
+                   (rule_id, rule_name, count, threshold, window_seconds, delivery, fired_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (rule_id, rule_name, count, threshold, window_seconds, delivery, at),
             )
-            return cur.fetchone()[0]
+
+    def alert_events(self, limit: int = 50, rule_id: Optional[int] = None) -> list[dict]:
+        limit = max(1, min(limit, 500))
+        sql = "SELECT id, rule_id, rule_name, count, threshold, window_seconds, delivery, fired_at FROM alert_events"
+        args: list = []
+        if rule_id is not None:
+            sql += " WHERE rule_id = %s"
+            args.append(rule_id)
+        sql += " ORDER BY fired_at DESC, id DESC LIMIT %s"
+        args.append(limit)
+        with self.pool.connection() as conn:
+            return [
+                {
+                    "id": r[0],
+                    "rule_id": r[1],
+                    "rule_name": r[2],
+                    "count": r[3],
+                    "threshold": r[4],
+                    "window_seconds": r[5],
+                    "delivery": r[6],
+                    "fired_at": r[7].isoformat(),
+                }
+                for r in conn.execute(sql, args).fetchall()
+            ]
 
     def search(
         self,

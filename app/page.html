@@ -4,7 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>LogScope — Observability Dashboard</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<!-- Chart.js 4.4.1 (MIT) is vendored and served locally so the dashboard works offline / air-gapped. -->
+<script src="/static/chart.umd.min.js"></script>
 <style>
   :root { --bg:#0b0e14; --panel:#141922; --border:#232a36; --fg:#e6e9ef; --muted:#8a93a6;
           --info:#4f8cff; --warn:#f5a623; --error:#ff5c5c; --accent:#6ee7b7; }
@@ -34,7 +35,23 @@
   .msg { color:var(--fg); }
   .tablewrap { max-height:440px; overflow:auto; }
   .charts { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
-  @media (max-width:820px){ .cards{grid-template-columns:repeat(2,1fr);} .charts{grid-template-columns:1fr;} }
+  button { background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#0b0e14; border-color:var(--accent); font-weight:600; }
+  button.small { padding:3px 8px; font-size:12px; }
+  .ruleform { display:grid; grid-template-columns:2fr 2fr 1fr 1fr 1fr 1fr; gap:8px; margin-bottom:8px; }
+  .ruleform input, .ruleform select { width:100%; min-width:0; }
+  .ruleform .wide { grid-column:1 / span 4; } .ruleform .acts { grid-column:5 / span 2; display:flex; gap:8px; }
+  .hint { color:var(--muted); font-size:12px; margin:4px 0 12px; }
+  .formerr { color:var(--error); font-size:12.5px; min-height:18px; }
+  .meter { display:inline-block; width:70px; height:6px; background:var(--border); border-radius:3px; vertical-align:middle; margin-right:6px; overflow:hidden; }
+  .meter > i { display:block; height:100%; background:var(--accent); }
+  .meter.hot > i { background:var(--error); }
+  .muted { color:var(--muted); }
+  .alerts-grid { display:grid; grid-template-columns:3fr 2fr; gap:20px; }
+  .fired { color:var(--error); font-weight:600; }
+  @media (max-width:820px){ .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
+    .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
 </head>
 <body>
@@ -68,10 +85,43 @@
       <input type="text" id="q" placeholder="Full-text search (e.g. timeout, payment declined)" />
       <select id="service"><option value="">all services</option></select>
       <select id="level"><option value="">all levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select>
+      <button id="alert-from-search" title="Create an alert rule that fires when this search gets too many hits">Alert on this search</button>
     </div>
     <div class="tablewrap">
       <table><thead><tr><th>Time</th><th>Service</th><th>Level</th><th>Message</th><th>Trace</th></tr></thead>
       <tbody id="rows"></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel" id="alerts-panel">
+    <h2>Alert rules</h2>
+    <div class="hint" id="builtin-hint"></div>
+    <form id="ruleform" class="ruleform" autocomplete="off">
+      <input type="text" id="r-name" placeholder="Rule name (e.g. Payment failures)" maxlength="80" required />
+      <input type="text" id="r-query" placeholder="Full-text search (optional)" maxlength="200" />
+      <select id="r-service"><option value="">any service</option></select>
+      <select id="r-level"><option value="">any level</option><option>debug</option><option>info</option><option>warn</option><option selected>error</option></select>
+      <input type="number" id="r-threshold" min="1" value="10" title="Fire when at least this many matching logs arrive" />
+      <select id="r-window" title="Within this window">
+        <option value="60">in 1m</option><option value="300" selected>in 5m</option><option value="900">in 15m</option>
+        <option value="3600">in 1h</option><option value="86400">in 24h</option>
+      </select>
+      <input type="url" id="r-webhook" class="wide" placeholder="Webhook URL (Slack/Discord-compatible, optional; empty = print to alerter stdout)" maxlength="500" />
+      <div class="acts"><button type="submit" class="primary">Add rule</button></div>
+    </form>
+    <div class="formerr" id="r-err"></div>
+    <div class="alerts-grid">
+      <div class="tablewrap" style="max-height:320px">
+        <table><thead><tr><th>Rule</th><th>Matches</th><th>Now</th><th>Notify</th><th></th></tr></thead>
+        <tbody id="rules"></tbody></table>
+      </div>
+      <div>
+        <h2>Recent alerts</h2>
+        <div class="tablewrap" style="max-height:290px">
+          <table><thead><tr><th>Fired</th><th>Rule</th><th>Count</th><th>Delivery</th></tr></thead>
+          <tbody id="events"></tbody></table>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -81,6 +131,8 @@ const $ = (id) => document.getElementById(id);
 let volChart, errChart;
 
 function mkChart(ctx, color) {
+  // If the chart library failed to load, keep the rest of the dashboard working.
+  if (typeof Chart === "undefined") return { data:{ labels:[], datasets:[{ data:[] }] }, update(){} };
   return new Chart(ctx, {
     type: "line",
     data: { labels: [], datasets: [{ data: [], borderColor: color, backgroundColor: color+"22", fill:true, tension:.3, pointRadius:0, borderWidth:2 }] },
@@ -104,7 +156,7 @@ async function loadStats() {
   errChart.data.labels = labels; errChart.data.datasets[0].data = buckets.map(b=> b.total ? +(b.errors/b.total*100).toFixed(1):0); errChart.update();
 }
 
-function esc(s){ return (s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
 async function loadLogs() {
   const p = new URLSearchParams({ range:$("range").value, q:$("q").value, service:$("service").value, level:$("level").value, limit:"150" });
@@ -112,7 +164,7 @@ async function loadLogs() {
   $("rows").innerHTML = rows.map(x => `<tr>
     <td class="ts">${new Date(x.time).toLocaleTimeString()}</td>
     <td class="svc">${esc(x.service)}</td>
-    <td><span class="lvl ${x.level}">${x.level}</span></td>
+    <td><span class="lvl ${esc(x.level)}">${esc(x.level)}</span></td>
     <td class="msg">${esc(x.message)}</td>
     <td class="tid">${esc(x.trace_id||"")}</td></tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted);padding:20px;text-align:center">No matching logs</td></tr>`;
 }
@@ -121,14 +173,103 @@ async function loadServices() {
   const r = await fetch("/api/services"); const svcs = await r.json();
   const sel = $("service"); const cur = sel.value;
   sel.innerHTML = `<option value="">all services</option>` + svcs.map(s=>`<option ${s===cur?"selected":""}>${esc(s)}</option>`).join("");
+  syncRuleServices(svcs);
+}
+
+// ---- alert rules ----
+let authRequired = false;
+function token(){ try { return localStorage.getItem("logscope.adminToken") || ""; } catch { return ""; } }
+function saveToken(t){ try { localStorage.setItem("logscope.adminToken", t); } catch {} }
+async function adminFetch(url, opts = {}) {
+  const send = () => fetch(url, { ...opts, headers: { "Content-Type":"application/json", ...(token() ? { Authorization: "Bearer "+token() } : {}) } });
+  let r = await send();
+  if (r.status === 401) {
+    const t = prompt("This dashboard requires an admin token to change alert rules (LOGSCOPE_ADMIN_TOKEN):");
+    if (!t) return r;
+    saveToken(t.trim()); r = await send();
+  }
+  return r;
+}
+function errText(body) {
+  if (!body) return "Request failed";
+  if (typeof body.detail === "string") return body.detail;
+  if (Array.isArray(body.detail)) return body.detail.map(d => (d.loc||[]).slice(-1)[0] + ": " + d.msg).join("; ");
+  return "Request failed";
+}
+function winLabel(s){ return s % 3600 === 0 ? (s/3600)+"h" : s % 60 === 0 ? (s/60)+"m" : s+"s"; }
+function ruleFilters(r){
+  const parts = [];
+  if (r.query) parts.push(`"${esc(r.query)}"`);
+  parts.push(r.service ? esc(r.service) : "any service");
+  parts.push(r.level ? r.level : "any level");
+  return parts.join(" · ");
+}
+async function loadAlertConfig() {
+  const r = await fetch("/api/alerts/config"); const c = await r.json();
+  authRequired = c.authRequired;
+  $("builtin-hint").textContent = `Built-in rule (from env): ${c.builtin.threshold}+ errors in ${winLabel(c.builtin.window_seconds)} → ${c.builtin.webhook_set ? "webhook" : "alerter stdout"}. Add your own rules for any search, service or level.` + (authRequired ? " Changes require the admin token." : "");
+}
+async function loadRules() {
+  const r = await fetch("/api/alerts/rules"); const rules = await r.json();
+  $("rules").innerHTML = rules.map(x => {
+    const pct = Math.min(100, Math.round(x.current_count / x.threshold * 100));
+    const hot = x.current_count >= x.threshold;
+    return `<tr${x.enabled ? "" : ' class="muted"'}>
+      <td><b>${esc(x.name)}</b><div class="muted">${x.last_fired_at ? "last fired "+new Date(x.last_fired_at).toLocaleString() : "never fired"}</div></td>
+      <td>${ruleFilters(x)}<div class="muted">≥ ${x.threshold} in ${winLabel(x.window_seconds)}</div></td>
+      <td><span class="meter${hot?" hot":""}"><i style="width:${pct}%"></i></span>${x.current_count}/${x.threshold}</td>
+      <td>${x.webhook_set ? esc(x.webhook_host) : '<span class="muted">stdout</span>'}</td>
+      <td style="white-space:nowrap"><button class="small" data-toggle="${x.id}" data-enabled="${x.enabled}">${x.enabled ? "Pause" : "Resume"}</button>
+          <button class="small" data-del="${x.id}" data-name="${esc(x.name)}">Delete</button></td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="muted" style="padding:16px;text-align:center">No custom rules yet. Search for something in the log explorer and press “Alert on this search”.</td></tr>`;
+}
+async function loadEvents() {
+  const r = await fetch("/api/alerts/events?limit=30"); const ev = await r.json();
+  $("events").innerHTML = ev.map(e => `<tr>
+    <td class="ts">${new Date(e.fired_at).toLocaleString()}</td>
+    <td class="fired">${esc(e.rule_name)}</td>
+    <td>${e.count}/${e.threshold} in ${winLabel(e.window_seconds)}</td>
+    <td class="muted">${esc(e.delivery)}</td></tr>`).join("") || `<tr><td colspan="4" class="muted" style="padding:16px;text-align:center">No alerts have fired.</td></tr>`;
+}
+$("ruleform").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); $("r-err").textContent = "";
+  const body = { name:$("r-name").value, query:$("r-query").value, service:$("r-service").value, level:$("r-level").value,
+                 threshold: parseInt($("r-threshold").value, 10), window_seconds: parseInt($("r-window").value, 10), webhook:$("r-webhook").value };
+  const r = await adminFetch("/api/alerts/rules", { method:"POST", body: JSON.stringify(body) });
+  if (!r.ok) { $("r-err").textContent = errText(await r.json().catch(()=>null)); return; }
+  $("r-name").value = ""; $("r-query").value = ""; $("r-webhook").value = "";
+  loadRules();
+});
+$("rules").addEventListener("click", async (ev) => {
+  const t = ev.target;
+  if (t.dataset.toggle) {
+    const r = await adminFetch(`/api/alerts/rules/${t.dataset.toggle}`, { method:"PATCH", body: JSON.stringify({ enabled: t.dataset.enabled !== "true" }) });
+    if (!r.ok) $("r-err").textContent = errText(await r.json().catch(()=>null));
+    loadRules();
+  } else if (t.dataset.del) {
+    if (!confirm(`Delete alert rule “${t.dataset.name}”? Its alert history is kept.`)) return;
+    const r = await adminFetch(`/api/alerts/rules/${t.dataset.del}`, { method:"DELETE" });
+    if (!r.ok) $("r-err").textContent = errText(await r.json().catch(()=>null));
+    loadRules();
+  }
+});
+$("alert-from-search").addEventListener("click", () => {
+  $("r-query").value = $("q").value; $("r-service").value = $("service").value; $("r-level").value = $("level").value;
+  if (!$("r-name").value) $("r-name").value = [$("q").value || null, $("service").value || null, $("level").value || null].filter(Boolean).join(" · ") || "All logs";
+  $("alerts-panel").scrollIntoView({ behavior:"smooth" }); $("r-threshold").focus();
+});
+function syncRuleServices(svcs) {
+  const sel = $("r-service"); const cur = sel.value;
+  sel.innerHTML = `<option value="">any service</option>` + svcs.map(s=>`<option ${s===cur?"selected":""}>${esc(s)}</option>`).join("");
 }
 
 function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
 ["q","service","level","range"].forEach(id => $(id).addEventListener("input", refresh));
-loadServices(); refresh();
+loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents();
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
+setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);
 </script>
 </body>

@@ -1,12 +1,23 @@
-"""Runs a scheduled aggregation query — "how many errors in the last N minutes?"
-— and fires a webhook when the count crosses a threshold. A cooldown prevents
-alert storms: once fired, it stays quiet for one window even if the condition
-persists."""
+"""Evaluates alert rules on a schedule and fires a webhook when one trips.
+
+Two kinds of rule are checked every CHECK_EVERY_SECONDS:
+
+* the built-in error-spike rule from the environment
+  (ALERT_THRESHOLD errors within ALERT_WINDOW_SECONDS -> ALERT_WEBHOOK), and
+* user-defined rules created from the dashboard or the API: any full-text
+  search + service + level filter, with its own threshold, window and webhook.
+
+A cooldown equal to the rule's window prevents alert storms: once fired, a rule
+stays quiet for one window even if the condition persists. For user rules the
+last-fired time is stored in Postgres, so restarting the alerter does not
+re-page anyone for an incident that already paged them. Every fire is written
+to the alert_events table, which the dashboard shows as alert history."""
 from __future__ import annotations
 
 import signal
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Callable, Optional
 
 import httpx
 
@@ -14,6 +25,7 @@ from .config import cfg
 from .db import Store
 
 CHECK_EVERY_SECONDS = 15
+BUILTIN_RULE_NAME = "Built-in: error spike"
 
 
 def should_alert(
@@ -30,28 +42,111 @@ def should_alert(
     return last_fired is None or (now - last_fired) >= cooldown
 
 
-def fire(webhook: str, count: int, threshold: int, window_seconds: int) -> None:
-    mins = window_seconds // 60
-    text = f"🚨 Error spike: {count} error logs in the last {mins}m (threshold {threshold})"
+def describe_window(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def alert_text(rule: dict, count: int) -> str:
+    """Human-readable alert message (Slack/Discord/Teams-compatible text)."""
+    filters = []
+    if rule.get("query"):
+        filters.append(f'search "{rule["query"]}"')
+    if rule.get("service"):
+        filters.append(f"service={rule['service']}")
+    if rule.get("level"):
+        filters.append(f"level={rule['level']}")
+    where = f" ({', '.join(filters)})" if filters else ""
+    return (
+        f"🚨 {rule['name']}: {count} matching logs in the last "
+        f"{describe_window(rule['window_seconds'])}{where}, threshold {rule['threshold']}"
+    )
+
+
+def deliver(webhook: str, text: str) -> str:
+    """Send the alert and return a short delivery status for the history log.
+    Without a webhook the alert prints to stdout (stub mode), so the pipeline is
+    fully demo-able without Slack."""
     if not webhook:
-        # Stub mode: no webhook configured, so the alert prints to stdout. The
-        # pipeline is fully demo-able without Slack.
         print(f"ALERT (stub): {text}", flush=True)
-        return
+        return "stdout"
     try:
-        resp = httpx.post(webhook, json={"text": text}, timeout=5)  # Slack-compatible
+        # Redirects are not followed (httpx default), so a webhook can't bounce
+        # the alerter to some other internal address.
+        resp = httpx.post(webhook, json={"text": text}, timeout=5)
         print(f"ALERT sent ({resp.status_code}): {text}", flush=True)
+        return f"webhook {resp.status_code}"
     except Exception as e:  # noqa: BLE001
         print(f"alerter webhook error: {e}", flush=True)
+        return f"webhook error: {type(e).__name__}"
+
+
+# Kept for backwards compatibility with anything that imported it.
+def fire(webhook: str, count: int, threshold: int, window_seconds: int) -> str:
+    rule = {"name": "Error spike", "threshold": threshold, "window_seconds": window_seconds}
+    return deliver(webhook, alert_text(rule, count))
+
+
+def evaluate_rules(
+    store: Store,
+    now: datetime,
+    send: Callable[[str, str], str] = deliver,
+) -> list[dict]:
+    """Check every enabled user rule once. Fires (and records) the ones whose
+    count reached the threshold outside their cooldown. Returns what fired.
+    One broken rule never stops the others from being checked."""
+    fired: list[dict] = []
+    for rule in store.list_rules(enabled_only=True):
+        window = timedelta(seconds=rule["window_seconds"])
+        try:
+            count = store.count_matching(
+                now - window, query=rule["query"], service=rule["service"], level=rule["level"]
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"alerter: rule {rule['id']} query failed: {e}", flush=True)
+            continue
+        last = datetime.fromisoformat(rule["last_fired_at"]) if rule["last_fired_at"] else None
+        if not should_alert(count, rule["threshold"], last, now, window):
+            continue
+        status = send(rule["webhook"], alert_text(rule, count))
+        store.mark_rule_fired(rule["id"], now)
+        store.record_alert(rule["id"], rule["name"], count, rule["threshold"],
+                           rule["window_seconds"], status, now)
+        fired.append({"rule_id": rule["id"], "name": rule["name"], "count": count, "delivery": status})
+    return fired
+
+
+def evaluate_builtin(
+    store: Store,
+    now: datetime,
+    last_fired: Optional[datetime],
+    threshold: int,
+    window_seconds: int,
+    webhook: str,
+    send: Callable[[str, str], str] = deliver,
+) -> Optional[datetime]:
+    """The original env-configured error-spike rule. Returns the new
+    last-fired time (unchanged if it did not fire)."""
+    window = timedelta(seconds=window_seconds)
+    count = store.error_count(now - window)
+    if not should_alert(count, threshold, last_fired, now, window):
+        return last_fired
+    rule = {"name": BUILTIN_RULE_NAME, "threshold": threshold,
+            "window_seconds": window_seconds, "level": "error"}
+    status = send(webhook, alert_text(rule, count))
+    store.record_alert(None, BUILTIN_RULE_NAME, count, threshold, window_seconds, status, now)
+    return now
 
 
 def run() -> None:
     store = Store(cfg.database_url)
     store.migrate()
-    window = timedelta(seconds=cfg.alert_window_seconds)
     print(
-        f"alerter: >= {cfg.alert_threshold} errors within {cfg.alert_window_seconds}s "
-        f"-> alert (cooldown {cfg.alert_window_seconds}s)",
+        f"alerter: built-in rule >= {cfg.alert_threshold} errors within "
+        f"{cfg.alert_window_seconds}s; plus user rules from the dashboard",
         flush=True,
     )
 
@@ -64,18 +159,17 @@ def run() -> None:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    last_fired: datetime | None = None
+    last_builtin: datetime | None = None
     while running:
         now = datetime.now(timezone.utc)
         try:
-            count = store.error_count(now - window)
+            last_builtin = evaluate_builtin(
+                store, now, last_builtin, cfg.alert_threshold,
+                cfg.alert_window_seconds, cfg.alert_webhook,
+            )
+            evaluate_rules(store, now)
         except Exception as e:  # noqa: BLE001
             print(f"alerter query error: {e}", flush=True)
-            time.sleep(CHECK_EVERY_SECONDS)
-            continue
-        if should_alert(count, cfg.alert_threshold, last_fired, now, window):
-            fire(cfg.alert_webhook, count, cfg.alert_threshold, cfg.alert_window_seconds)
-            last_fired = now
         # sleep in small steps so shutdown is responsive
         for _ in range(CHECK_EVERY_SECONDS):
             if not running:

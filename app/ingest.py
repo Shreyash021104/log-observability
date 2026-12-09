@@ -33,33 +33,63 @@ async def health():
     return {"ok": True}
 
 
-def _parse(body: bytes) -> list[LogLine]:
+def _parse(body: bytes) -> tuple[list[LogLine], list[str]]:
     """Accept a JSON array of log lines OR newline-delimited JSON (NDJSON),
-    which is what most log agents emit."""
+    which is what most log agents emit.
+
+    Each line is validated on its own: one malformed line is reported back
+    instead of failing the whole batch, so a single bad line from one app can't
+    make the agent's entire batch bounce. Returns (accepted, errors)."""
     text = body.strip()
     if not text:
-        return []
+        return [], []
+    good: list[LogLine] = []
+    errors: list[str] = []
     if text[:1] == b"[":
-        return [LogLine.model_validate(x) for x in json.loads(text)]
-    lines = []
-    for raw in text.split(b"\n"):
+        items = json.loads(text)  # a broken array is a client bug -> 400
+        if not isinstance(items, list):
+            raise ValueError("expected a JSON array")
+        for i, x in enumerate(items):
+            try:
+                good.append(LogLine.model_validate(x))
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"item {i}: {_short(e)}")
+        return good, errors
+    for i, raw in enumerate(text.split(b"\n")):
         raw = raw.strip()
-        if raw:
-            lines.append(LogLine.from_json(raw))
-    return lines
+        if not raw:
+            continue
+        try:
+            good.append(LogLine.from_json(raw))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"line {i}: {_short(e)}")
+    return good, errors
+
+
+def _short(e: Exception) -> str:
+    return str(e).splitlines()[0][:200]
+
+
+MAX_REPORTED_ERRORS = 20
 
 
 @app.post("/ingest")
 async def ingest(request: Request):
     body = await request.body()
     try:
-        lines = _parse(body)
+        lines, errors = _parse(body)
     except Exception as e:  # noqa: BLE001 - surface parse errors to the client
         return Response(f"bad request: {e}", status_code=400)
+    if errors and not lines:
+        # Nothing usable at all: tell the client plainly.
+        return Response(
+            json.dumps({"accepted": 0, "rejected": len(errors), "errors": errors[:MAX_REPORTED_ERRORS]}),
+            status_code=400,
+            media_type="application/json",
+        )
     assert _bus is not None
     _bus.publish_batch([l.to_json() for l in lines])
-    return Response(
-        json.dumps({"accepted": len(lines)}),
-        status_code=202,
-        media_type="application/json",
-    )
+    payload: dict = {"accepted": len(lines)}
+    if errors:
+        payload.update(rejected=len(errors), errors=errors[:MAX_REPORTED_ERRORS])
+    return Response(json.dumps(payload), status_code=202, media_type="application/json")

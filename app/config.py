@@ -27,5 +27,14 @@ class Config:
     alert_threshold: int = int(os.getenv("ALERT_THRESHOLD", "20"))
     alert_webhook: str = os.getenv("ALERT_WEBHOOK", "")  # empty -> stub (log to stdout)
 
+    # Optional admin token. When set, creating/editing/deleting alert rules
+    # needs "Authorization: Bearer <token>". Set it whenever the dashboard is
+    # reachable by anyone other than you.
+    admin_token: str = os.getenv("LOGSCOPE_ADMIN_TOKEN", "")
+
+    # Agent: where it remembers how far it has shipped each file, so a restart
+    # resumes instead of skipping or re-sending lines.
+    agent_state_file: str = os.getenv("AGENT_STATE_FILE", "logs/.agent-offsets.json")
+
 
 cfg = Config()

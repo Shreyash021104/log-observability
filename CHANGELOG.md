@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- **One-command quick start.** `docker compose up --build` runs Postgres, Redis,
+  every component and demo services; dashboard at http://localhost:8080. Ports
+  bind to 127.0.0.1. A CI job boots this stack on every pull request.
+- **Retention.** Logs live in one Postgres partition per UTC day; `RETENTION_DAYS`
+  (or the dashboard) sets how many days to keep and expired days are dropped
+  whole. `0` keeps everything and is the default outside docker compose.
+- **Storage and retention panel** in the dashboard: disk used, logs per day,
+  oldest log, when each day will be deleted, change retention, clean up now.
+- `GET /api/storage`, `PUT /api/storage/retention`, `POST /api/storage/cleanup`.
+- Issue and pull request templates.
+
+### Changed
+- The `logs` table is partitioned by day. Existing installs are converted
+  automatically on the first start, keeping every row and id.
+- Logs with timestamps outside the prepared days go to a catch-all partition
+  instead of failing, so odd clocks cannot stall the indexer.
+- README rewritten as a landing page with the quick start first.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

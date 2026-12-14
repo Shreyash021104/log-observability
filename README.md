@@ -1,9 +1,23 @@
-# LogScope — Log Aggregation & Observability Pipeline
+# LogScope
 
-A self-built mini-Datadog: sample services emit structured logs, a lightweight agent ships
-them through a **buffered streaming pipeline**, they're indexed for **full-text search**,
-and a live dashboard shows volume/error-rate trends with **threshold alerting** on error
-spikes.
+Self-hosted logs and alerts on just Postgres and Redis: ship logs, search them,
+turn any search into an alert, and keep disk use bounded with day-by-day retention.
+
+## Quick start (one command, no API keys)
+
+```bash
+git clone https://github.com/Shreyash021104/log-observability && cd log-observability
+docker compose up --build
+# open http://localhost:8080
+```
+
+This starts Postgres, Redis, the ingest API, indexer, alerter and dashboard,
+plus three fake services and the shipping agent so there is data to look at
+right away. Logs are kept for 7 days (`RETENTION_DAYS=7 docker compose up` to
+change it). Leave out the demo data with `docker compose up --build --scale demo=0`
+and point your own agent at `http://localhost:8081/ingest`. Ports listen on
+127.0.0.1 only. Nothing leaves your machine. CI boots this exact stack on every
+pull request and checks that logs become searchable.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Logs flowing through the pipeline into the dashboard, full-text search, and an error-spike alert firing" width="100%" />
@@ -58,6 +72,46 @@ Notes:
   `Authorization: Bearer <token>` (the dashboard asks for it once).
 - The original env-configured rule (`ALERT_THRESHOLD` errors in
   `ALERT_WINDOW_SECONDS`) still runs as the built-in rule and shows up in history.
+
+## Keep disk use bounded (retention)
+
+Logs are stored in one Postgres partition per UTC day. Retention drops whole
+days, which Postgres does instantly and without the cleanup cost of a big
+`DELETE` ([Postgres docs](https://www.postgresql.org/docs/18/ddl-partitioning.html)).
+The **Storage and retention** panel shows disk used, logs per day, the oldest
+log, and exactly when each day will be deleted. You can change the number of
+days there (it asks before deleting anything) or press **Clean up now**.
+
+<p align="center">
+  <img src="docs/storage-retention.png" alt="Storage and retention panel: disk used, logs stored, oldest log, retention of 7 days, and a table of days with size and deletion time" width="100%" />
+  <br>
+  <em>Real screenshot from a local run with 9 days of seeded history and RETENTION_DAYS=7. On start the indexer dropped the 3 expired days.</em>
+</p>
+
+| Setting | Default | What it does |
+|---|---|---|
+| `RETENTION_DAYS` | `0` (keep forever); `7` in docker compose | Days of logs to keep. A value saved in the dashboard wins over this. |
+| `MAINTENANCE_INTERVAL_SECONDS` | `600` | How often the indexer creates upcoming day partitions and drops expired ones. |
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/storage` | Disk used, rows per day, oldest log, retention and last cleanup |
+| `PUT /api/storage/retention` | `{"days": 14}` to change, `{"days": null}` to go back to `RETENTION_DAYS` |
+| `POST /api/storage/cleanup` | Run retention now and report what was dropped |
+
+Both changes need the admin token when `LOGSCOPE_ADMIN_TOKEN` is set.
+
+Details that matter:
+
+- **Upgrading from 1.1.0 is automatic.** The first start converts the old
+  table into day partitions in one transaction, keeping every row and its id.
+  On a large table this takes a while, so run `python scripts/migrate.py` once
+  before starting the other components.
+- **Odd timestamps never block ingestion.** A log dated in the far future or
+  far past lands in a catch-all partition instead of failing the insert. When
+  its day comes, it moves into that day's partition.
+- In a local test, 12,929 demo log lines used 5.5 MB including the full-text
+  index, about 430 bytes per line. Your number depends on message length.
 
 ## The problem this is built around
 
@@ -121,14 +175,13 @@ duplicates. Level names are normalized (`ERROR`, `Warning`, `fatal` become
 
 ## Adapted stack (and why)
 
-The guide's reference stack is Fluent Bit + Kafka + Elasticsearch. This build keeps the
-**exact same architecture** with lighter, dependency-free substitutes so it runs on a
-laptop with no Docker:
+The classic stack for this job is Fluent Bit + Kafka + Elasticsearch. LogScope keeps the
+**same architecture** with lighter substitutes, so it runs on a laptop:
 
-| Role | Guide's suggestion | This build | Why |
+| Role | Classic choice | LogScope | Why |
 |---|---|---|---|
 | Log shipping | Fluent Bit | Custom Python file-tailing agent | Same job (tail, batch, ship); no extra runtime |
-| Buffer | Kafka | **Redis Streams** (consumer group) | Guide's stated lighter option; same at-least-once semantics |
+| Buffer | Kafka | **Redis Streams** (consumer group) | Lighter; same at-least-once semantics |
 | Index/search | Elasticsearch | **Postgres full-text** (`tsvector`+GIN) | Real full-text + aggregation at this scale, no ES cluster to run |
 | Dashboard | Grafana/React | FastAPI + Chart.js | Self-contained, purpose-built for this data |
 | Alerting | cron worker | scheduled worker + webhook | Same design |
@@ -147,8 +200,8 @@ melting the database.
 The indexer reads with a **consumer group**, writes a batch, then `XACK`s. Crash before the
 ack → the batch is redelivered on restart. I deliberately *don't* deduplicate: a repeated
 log line is harmless, so exactly-once machinery would be complexity for no benefit. (Contrast
-with the billing webhook in Project 5, where duplicates *do* matter and idempotency is
-mandatory — knowing when you need it is the point.)
+with a billing webhook, where duplicates *do* matter and idempotency is
+mandatory. Knowing when you need it is the point.)
 
 ### 3. "Buffer depth" must mean lag, not size
 My first dashboard showed `XLEN` as buffer depth — but acked messages stay in the stream, so
@@ -172,7 +225,9 @@ python scripts/migrate.py
 python -m pytest -q
 ```
 
-They cover: custom alert rules (search/service/level matching, firing, persisted
+They cover: retention and day partitions (upgrade from an unpartitioned table keeps
+every row and id, expired days dropped, odd timestamps routed and later moved, retention
+0 keeps everything, storage API and admin token), custom alert rules (search/service/level matching, firing, persisted
 cooldown, paused rules, history), the alert rules HTTP API (validation, admin token,
 webhook masking), agent delivery (retry, backoff, offsets, restart resume, partial
 lines, rotation), level normalization, alert threshold+cooldown logic (unit), ingest parsing of JSON arrays and NDJSON
@@ -180,7 +235,7 @@ lines, rotation), level normalization, alert threshold+cooldown logic (unit), in
 (integration), and the end-to-end path — a log published to the stream is drained by the
 indexer into Postgres and becomes searchable, then a second drain finds nothing (acked).
 
-## Running locally
+## Running locally without Docker
 
 Requires Python 3.11+, PostgreSQL, and Redis (`brew install postgresql@16 redis && brew
 services start postgresql@16 && brew services start redis`).
@@ -217,9 +272,8 @@ python -m app agent               # tail logs/*.log → ingest
   the only component that would change.
 - **Multiple indexer replicas** — the consumer group already load-balances across
   consumers, so this is horizontal out of the box.
-- **Partition the `logs` table by day** and age out old partitions, instead of one big table.
 - **Trace correlation**: every log already carries a `trace_id`, so linking to the
-  distributed traces from Project 4 is a join away.
+  distributed traces is a join away.
 
 ## License
 

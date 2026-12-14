@@ -22,59 +22,60 @@ Honest position: all three are far more capable. LogScope wins only on simplicit
 
 ## Business model
 
-Open source (MIT). No paid tier today. Running cost for a user is one Postgres and one Redis; there are no paid APIs. A hosted version is possible later but not planned.
+Open source (MIT). No paid tier today. Running cost for a user is one Postgres and one Redis; there are no paid APIs. Disk is the cost that grows: measured about 430 bytes per log line including the full-text index (12,929 demo lines = 5.5 MB, 2026-12-14), so 1 million lines a day kept for 7 days is roughly 3 GB. Retention caps it. A hosted version is possible later but not planned.
 
 ## Leadership status
 
-| Seat | Status (2026-12-10) | Top risk |
+| Seat | Status (2026-12-14) | Top risk |
 |---|---|---|
-| CEO | v1.1.0 adds custom alert rules; 0 stars, 0 forks | Unclear reason to choose us over Loki/OpenObserve beyond "smaller" |
-| CPO | Search to alert loop works in the UI and API | No one-command way to try it yet |
-| CTO | 41 tests pass; agent now at-least-once with persisted offsets | Single indexer, no retention, no load test numbers yet |
-| CISO | XSS fixed, certifi CVE fixed, CI read-only, SECURITY.md, Dependabot | No auth on ingest or reads; safe only on localhost/VPN |
-| COO | CI green and required; CHANGELOG added | No Docker/compose quick start, no tagged release |
-| CMO | README shows alert rules with a real screenshot | README still reads partly like a course project; no LAUNCH.md |
-| CFO | $0 software cost; Postgres + Redis only | Unbounded `logs` table growth (disk) |
-| GC | MIT; Chart.js (MIT) vendored with license | Name conflict with Novel Bits "LogScope" |
+| CEO | v1.2.0: one-command compose quick start and retention; 0 stars, 0 forks | Still no reason to pick us over Loki beyond "smaller and simpler" |
+| CPO | `docker compose up --build` gives a dashboard with demo data | No way to see a log's `fields` or jump to its trace |
+| CTO | 57 tests pass; logs partitioned by day; compose booted in CI | Single indexer; no load test numbers |
+| CISO | No known vulnerable deps; compose ports on 127.0.0.1, non-root image | No auth on ingest or reads |
+| COO | CI has `test` plus `compose` smoke job | No tagged release, no image publishing |
+| CMO | README now opens with pitch and quick start | No LAUNCH.md, no comparison table yet |
+| CFO | Measured about 430 bytes per log line incl. full-text index; retention bounds disk | No throughput number yet |
+| GC | Retention gives a privacy delete control; compose uses Redis 8 (AGPLv3 option) | Name conflict with Novel Bits "LogScope" |
 
 ## Roadmap (prioritized)
 
 1. [x] Custom alert rules with UI, API, history, persisted cooldown [CPO] (2026-12-10)
 2. [x] Agent at-least-once delivery: retry, offsets, restart resume [CTO] (2026-12-10)
-3. [ ] One-command `docker compose up` quick start with sample services [COO]
-4. [ ] Retention: daily partitions and `RETENTION_DAYS` auto-drop, shown in the UI [CFO/GC]
+3. [x] One-command `docker compose up` quick start with sample services [COO] (2026-12-14)
+4. [x] Retention: daily partitions and `RETENTION_DAYS` auto-drop, shown in the UI [CFO/GC] (2026-12-14)
 5. [ ] API keys for the ingest API and read access, per-agent keys [CISO]
 6. [ ] Log detail drawer: show `fields`, filter by trace ID with one click [CPO]
-7. [ ] Live tail mode in the explorer [CMO]
-8. [ ] Accept plain-text and Docker/journald logs in the agent (parsers) [CPO]
-9. [ ] Load test: sustained logs/second on a laptop, published in README [CTO/CFO]
+7. [ ] Accept plain-text and Docker/journald logs in the agent (parsers) [CPO]
+8. [ ] Load test: sustained logs/second on a laptop, published in README [CTO/CFO]
+9. [ ] Live tail mode in the explorer [CMO]
 10. [ ] Alert notifications: recovery message and per-rule templates [CPO]
 11. [ ] Container image publishing workflow (GHCR) [COO]
-12. [ ] README landing-page rewrite, LAUNCH.md drafts [CMO]
+12. [ ] Comparison table in README, LAUNCH.md drafts [CMO]
 
 ## Launch readiness checklist
 
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
-- [x] CI green on every PR (required `test` check) [CTO/COO]
-- [ ] One-command quick start that works on a clean machine, free no-key path [CPO/COO] (free path exists, not one command)
-- [ ] README as landing page: pitch, real demo, usage, comparison with sources [CPO/CMO] (demo and usage done; comparison and rewrite pending)
+- [x] CI green on every PR (required `test` check, plus `compose` smoke job) [CTO/COO]
+- [x] One-command quick start that works on a clean machine, free no-key path [CPO/COO] (`docker compose up --build`, booted in CI on every PR)
+- [ ] README as landing page: pitch, real demo, usage, comparison with sources [CPO/CMO] (pitch, quick start, demo, screenshots done; comparison table pending)
 - [x] SECURITY.md, Dependabot, least-privilege CI token, no secrets in repo, known vulnerabilities fixed [CISO]
 - [x] Branch protection on main requiring CI status checks only (no required reviews) [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md, issue and PR templates, 3-5 good first issues [COO/CMO]
-- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG done, release pending)
+- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md, issue and PR templates (done 2026-12-14), 3-5 good first issues [COO/CMO]
+- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG at 1.2.0; release needs Shreyash's approval)
 - [ ] Package or container publishing workflow prepared [COO]
-- [ ] Cost and business model section with real numbers [CFO] (model written; measured numbers pending load test)
-- [ ] Repo description, homepage and topics set via the API [CMO] (description and topics set; homepage missing)
+- [ ] Cost and business model section with real numbers [CFO] (bytes per log measured; throughput pending)
+- [ ] Repo description, homepage and topics set via the API [CMO] (homepage missing)
 - [ ] LAUNCH.md drafted per the social post rules [CMO]
 
-Launch ready: **no** (5 of 13).
+Launch ready: **no** (7 of 13).
 
 ## Open decisions for Shreyash
 
 - **Name.** "LogScope" is also the name of a firmware log viewer by Novel Bits ([docs](https://docs.novelbits.io/logscope/features/log-viewer/)). Keep it, or rename? (The Python package is already called `logpipe`.)
 - **Homepage URL** for the repo, if any.
-- **First release:** approve tagging v1.1.0 as the first GitHub release.
+- **First release:** approve tagging v1.2.0 as the first GitHub release.
+- **Dependabot PRs #2 to #9** (opened 2026-12-09): review and merge or close them; the team does not merge PRs it did not open.
 
 ## Sources
 
@@ -82,9 +83,14 @@ Launch ready: **no** (5 of 13).
 - SigNoz log-based alerts: https://signoz.io/docs/alerts-management/log-based-alerts
 - OpenObserve scheduled alerts: https://openobserve.ai/docs/user-guide/analytics/alerts/scheduled-alerts/
 - Novel Bits LogScope: https://docs.novelbits.io/logscope/features/log-viewer/
+- Grafana Loki retention (default keeps logs forever): https://grafana.com/docs/loki/latest/operations/storage/retention/
+- OpenObserve retention env var (default 3650 days): https://openobserve.ai/docs/administration/configuration/environment-variables/
+- PostgreSQL partitioning (drop partition vs bulk DELETE): https://www.postgresql.org/docs/18/ddl-partitioning.html
+- Redis licenses: https://redis.io/legal/licenses/
 - pip-audit result for certifi: PYSEC-2026-4320 (run locally 2026-12-10)
 
 ## Decision Log
 
 - **2026-12-09: Branch protection.** Shreyash approved running this repo without required PR approvals (approving review count 0) while keeping the required CI status checks.
 - **2026-12-10 02:10 IST: Custom alert rules.** Shipped search-based alert rules end to end, bundled with the agent no-loss fix (CTO blocker) and security fixes (CISO). COO wanted the compose quick start first; it is next. [Minutes](meetings/2026-12-10-0210.md)
+- **2026-12-14 18:11 IST: Retention and one-command quick start.** Logs partitioned by day with `RETENTION_DAYS` and a Storage panel (CFO/GC/CTO), bundled with `docker compose up` booted in CI (COO). Default stays keep-forever outside compose so upgrades never delete data. CISO's ingest API keys are next. [Minutes](meetings/2026-12-14-1811.md)

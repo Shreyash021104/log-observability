@@ -57,3 +57,43 @@ jobs:
 
       - name: Run tests (unit + Postgres/Redis integration)
         run: python -m pytest -q
+
+  # Proves the one-command quick start works on a clean machine: build the
+  # image, start the whole stack, and wait until demo logs are searchable.
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose up --build -d
+
+      - name: Wait for logs to flow end to end
+        run: |
+          for i in $(seq 1 60); do
+            n=$(curl -fsS "http://127.0.0.1:8080/api/search?range=5m&limit=500" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" || echo 0)
+            echo "attempt $i: $n searchable logs"
+            if [ "$n" -gt 20 ]; then break; fi
+            sleep 3
+          done
+          [ "$n" -gt 20 ]
+
+      - name: Check retention defaults and day partitions
+        run: |
+          curl -fsS http://127.0.0.1:8080/api/storage | python3 -c "
+          import sys, json
+          s = json.load(sys.stdin)
+          assert s['retention_days'] == 7, s['retention_days']
+          assert len([p for p in s['partitions'] if p['day']]) >= 3, s['partitions']
+          assert s['total_rows'] > 0
+          print('storage ok:', s['total_rows'], 'rows,', s['total_bytes'], 'bytes')
+          "
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 80
+
+      - name: Stop
+        if: always()
+        run: docker compose down -v

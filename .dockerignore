@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+logs
+docs
+meetings
+tests
+*.md
+.env
+!app/static/CHART_JS_LICENSE.md

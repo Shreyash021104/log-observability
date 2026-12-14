@@ -1,0 +1,97 @@
+# One-command quick start:  docker compose up --build
+# Then open http://localhost:8080 . No API keys, nothing leaves your machine.
+#
+# The "demo" service runs three fake services plus the shipping agent so the
+# dashboard has data right away. Run without it:  docker compose up --build --scale demo=0
+#
+# Ports are published on 127.0.0.1 only: there is no login on the dashboard
+# except the optional LOGSCOPE_ADMIN_TOKEN for changes.
+
+x-app: &app
+  build: .
+  image: logscope:local
+  restart: unless-stopped
+  environment: &env
+    DATABASE_URL: postgres://logscope:logscope@postgres:5432/logpipe
+    REDIS_URL: redis://redis:6379/0
+    INGEST_HOST: 0.0.0.0
+    INGEST_URL: http://ingest:8081/ingest
+    DASHBOARD_HOST: 0.0.0.0
+    RETENTION_DAYS: ${RETENTION_DAYS:-7}
+    LOGSCOPE_ADMIN_TOKEN: ${LOGSCOPE_ADMIN_TOKEN:-}
+    ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: logscope
+      POSTGRES_PASSWORD: logscope
+      POSTGRES_DB: logpipe
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U logscope -d logpipe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    image: logscope:local
+    command: ["python", "scripts/migrate.py"]
+    environment:
+      DATABASE_URL: postgres://logscope:logscope@postgres:5432/logpipe
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  ingest:
+    <<: *app
+    command: ["python", "-m", "app", "ingest"]
+    ports: ["127.0.0.1:8081:8081"]
+
+  indexer:
+    <<: *app
+    command: ["python", "-m", "app", "indexer"]
+
+  alerter:
+    <<: *app
+    command: ["python", "-m", "app", "alerter"]
+
+  dashboard:
+    <<: *app
+    command: ["python", "-m", "app", "dashboard"]
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/storage', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  demo:
+    <<: *app
+    command: ["python", "scripts/devrun.py", "--demo"]
+
+volumes:
+  pgdata:
+  redisdata:

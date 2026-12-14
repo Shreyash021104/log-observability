@@ -5,16 +5,21 @@ weight of running an ES cluster."""
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
 from psycopg_pool import ConnectionPool
 
 from .model import LogLine
 
-SCHEMA = """
+# The logs table is partitioned by day (UTC). Retention then means dropping
+# whole day partitions, which Postgres does instantly and without the VACUUM
+# churn of a bulk DELETE. Rows whose day has no partition yet (a far-future
+# clock, an old backfill) land in logs_default instead of failing the insert,
+# so a strange timestamp can never wedge the indexer.
+LOGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS logs (
-  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id        bigserial,
   ts        timestamptz NOT NULL,
   service   text NOT NULL,
   level     text NOT NULL,
@@ -22,12 +27,37 @@ CREATE TABLE IF NOT EXISTS logs (
   trace_id  text,
   fields    jsonb NOT NULL DEFAULT '{}',
   -- Full-text vector is maintained by Postgres, not the app.
-  search    tsvector GENERATED ALWAYS AS (to_tsvector('english', message)) STORED
-);
+  search    tsvector GENERATED ALWAYS AS (to_tsvector('english', message)) STORED,
+  PRIMARY KEY (id, ts)
+) PARTITION BY RANGE (ts);
+CREATE TABLE IF NOT EXISTS logs_default PARTITION OF logs DEFAULT;
 CREATE INDEX IF NOT EXISTS logs_search_idx  ON logs USING GIN (search);
 CREATE INDEX IF NOT EXISTS logs_ts_idx      ON logs (ts DESC);
 CREATE INDEX IF NOT EXISTS logs_svc_lvl_idx ON logs (service, level, ts DESC);
+"""
 
+# Plain key/value settings that the dashboard can change at runtime
+# (retention days, the result of the last cleanup).
+SETTINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+  key        text PRIMARY KEY,
+  value      jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+LOG_COLUMNS = "id, ts, service, level, message, trace_id, fields"
+PARTITION_PREFIX = "logs_p"
+# Advisory lock id shared by every process that changes the logs table layout,
+# so the indexer, dashboard and alerter can all call migrate() at once safely.
+_DDL_LOCK = 0x10650C0E
+# Partitions are kept ready from yesterday to this many days ahead.
+DAYS_AHEAD = 2
+# Day partitions estimated below this many rows are counted exactly.
+EXACT_COUNT_BELOW = 200_000
+
+# Alert rules and alert history.
+SCHEMA = """
 -- User-defined alert rules: "fire when >= threshold logs matching this search
 -- show up within window_seconds". last_fired_at lives in the database so the
 -- cooldown survives an alerter restart (no duplicate page after a deploy).
@@ -93,9 +123,218 @@ class Store:
     def close(self) -> None:
         self.pool.close()
 
-    def migrate(self) -> None:
+    def migrate(self, now: Optional[datetime] = None) -> None:
+        """Create or upgrade the schema. Safe to run from every process at once.
+
+        An install from v1.1.0 or earlier has a plain (unpartitioned) logs
+        table. It is converted in one transaction: every row is copied into
+        day partitions with its id kept, then the old table is dropped."""
+        now = now or datetime.now(timezone.utc)
         with self.pool.connection() as conn:
-            conn.execute(SCHEMA)
+            with conn.transaction():
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (_DDL_LOCK,))
+                kind = conn.execute(
+                    "SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relname = 'logs' AND n.nspname = current_schema()"
+                ).fetchone()
+                if kind and kind[0] == "r":
+                    self._convert_legacy_logs(conn)
+                else:
+                    conn.execute(LOGS_SCHEMA)
+                conn.execute(SETTINGS_SCHEMA)
+                conn.execute(SCHEMA)
+                self._ensure_partitions(conn, now)
+
+    def _convert_legacy_logs(self, conn) -> None:
+        conn.execute("ALTER TABLE logs RENAME TO logs_legacy")
+        # The old indexes would keep their names and block the new ones.
+        for idx in ("logs_search_idx", "logs_ts_idx", "logs_svc_lvl_idx"):
+            conn.execute(f"DROP INDEX IF EXISTS {idx}")
+        conn.execute("ALTER TABLE logs_legacy DROP CONSTRAINT IF EXISTS logs_pkey")
+        conn.execute(LOGS_SCHEMA)
+        days = conn.execute(
+            "SELECT DISTINCT (ts AT TIME ZONE 'UTC')::date FROM logs_legacy"
+        ).fetchall()
+        for (d,) in days:
+            self._create_partition(conn, d)
+        conn.execute(
+            f"INSERT INTO logs ({LOG_COLUMNS}) SELECT {LOG_COLUMNS} FROM logs_legacy"
+        )
+        conn.execute(
+            "SELECT setval(pg_get_serial_sequence('logs', 'id'), "
+            "coalesce((SELECT max(id) FROM logs), 0) + 1, false)"
+        )
+        conn.execute("DROP TABLE logs_legacy")
+
+    # ---- partitions and retention --------------------------------------
+
+    @staticmethod
+    def _partition_name(d: date) -> str:
+        return f"{PARTITION_PREFIX}{d:%Y%m%d}"
+
+    @staticmethod
+    def _day_bounds(d: date) -> tuple[datetime, datetime]:
+        start = datetime.combine(d, time.min, tzinfo=timezone.utc)
+        return start, start + timedelta(days=1)
+
+    def _create_partition(self, conn, d: date) -> bool:
+        """Create the partition for one UTC day if it is missing. Rows for that
+        day that already sit in logs_default are moved into it first (Postgres
+        refuses to create a partition while the default holds its rows)."""
+        name = self._partition_name(d)
+        if conn.execute("SELECT to_regclass(%s)", (name,)).fetchone()[0]:
+            return False
+        start, end = self._day_bounds(d)
+        conn.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS _moved "
+            "(id bigint, ts timestamptz, service text, level text, message text, "
+            "trace_id text, fields jsonb) ON COMMIT DROP"
+        )
+        conn.execute("TRUNCATE _moved")
+        conn.execute(
+            f"WITH d AS (DELETE FROM logs_default WHERE ts >= %s AND ts < %s RETURNING {LOG_COLUMNS}) "
+            f"INSERT INTO _moved SELECT * FROM d",
+            (start, end),
+        )
+        # Bounds come from a date object, never from user input.
+        conn.execute(
+            f"CREATE TABLE {name} PARTITION OF logs "
+            f"FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}')"
+        )
+        conn.execute(f"INSERT INTO logs ({LOG_COLUMNS}) SELECT {LOG_COLUMNS} FROM _moved")
+        return True
+
+    def _ensure_partitions(self, conn, now: datetime) -> list[str]:
+        today = now.astimezone(timezone.utc).date()
+        created = []
+        for offset in range(-1, DAYS_AHEAD + 1):
+            d = today + timedelta(days=offset)
+            if self._create_partition(conn, d):
+                created.append(self._partition_name(d))
+        return created
+
+    def _day_partitions(self, conn) -> list[tuple[str, date]]:
+        rows = conn.execute(
+            "SELECT c.relname FROM pg_inherits i "
+            "JOIN pg_class c ON c.oid = i.inhrelid "
+            "WHERE i.inhparent = 'logs'::regclass AND c.relname LIKE %s ORDER BY c.relname",
+            (PARTITION_PREFIX + "%",),
+        ).fetchall()
+        out = []
+        for (name,) in rows:
+            try:
+                out.append((name, datetime.strptime(name[len(PARTITION_PREFIX):], "%Y%m%d").date()))
+            except ValueError:
+                continue
+        return out
+
+    def maintain(self, retention_days: int, now: Optional[datetime] = None) -> dict:
+        """Create upcoming day partitions and enforce retention.
+
+        retention_days = 0 keeps logs forever. Otherwise a day partition is
+        dropped once every row in it is older than retention_days, and stray
+        rows in logs_default older than that are deleted. Returns what was
+        done, and stores it as the "last cleanup" for the dashboard."""
+        now = now or datetime.now(timezone.utc)
+        dropped: list[str] = []
+        deleted = 0
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (_DDL_LOCK,))
+                created = self._ensure_partitions(conn, now)
+                if retention_days > 0:
+                    cutoff = now - timedelta(days=retention_days)
+                    for name, d in self._day_partitions(conn):
+                        if self._day_bounds(d)[1] <= cutoff:
+                            conn.execute(f"DROP TABLE {name}")
+                            dropped.append(name)
+                    deleted = conn.execute(
+                        "DELETE FROM logs_default WHERE ts < %s", (cutoff,)
+                    ).rowcount
+                result = {
+                    "at": now.isoformat(),
+                    "retention_days": retention_days,
+                    "created": created,
+                    "dropped": dropped,
+                    "deleted_rows": deleted,
+                }
+                self._set_setting(conn, "last_cleanup", result)
+        return result
+
+    # ---- settings -------------------------------------------------------
+
+    @staticmethod
+    def _set_setting(conn, key: str, value) -> None:
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (%s, %s::jsonb, now()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (key, json.dumps(value)),
+        )
+
+    def get_setting(self, key: str, default=None):
+        with self.pool.connection() as conn:
+            r = conn.execute("SELECT value FROM settings WHERE key = %s", (key,)).fetchone()
+        return r[0] if r else default
+
+    def set_setting(self, key: str, value) -> None:
+        with self.pool.connection() as conn:
+            self._set_setting(conn, key, value)
+
+    def delete_setting(self, key: str) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("DELETE FROM settings WHERE key = %s", (key,))
+
+    def retention(self, env_default: int) -> tuple[int, str]:
+        """Effective retention in days and where it came from: a value saved
+        from the dashboard wins over the RETENTION_DAYS environment variable."""
+        saved = self.get_setting("retention_days")
+        if isinstance(saved, int) and saved >= 0:
+            return saved, "dashboard"
+        return max(0, env_default), "env"
+
+    def storage(self) -> dict:
+        """Disk use and row counts per day partition for the Storage panel.
+        Partitions under EXACT_COUNT_BELOW rows are counted exactly; bigger ones
+        use Postgres statistics, so the panel stays fast on big tables."""
+        with self.pool.connection() as conn:
+            parts = []
+            names = [(n, d) for n, d in self._day_partitions(conn)] + [("logs_default", None)]
+            total_bytes = 0
+            total_rows = 0
+            approx = False
+            for name, d in names:
+                size, est = conn.execute(
+                    "SELECT pg_total_relation_size(%s::regclass), c.reltuples "
+                    "FROM pg_class c WHERE c.oid = %s::regclass",
+                    (name, name),
+                ).fetchone()
+                # Stats can be stale (a partition analyzed while still empty
+                # reports 0), so only trust them for big partitions where an
+                # exact count would be slow.
+                if est is not None and est >= EXACT_COUNT_BELOW:
+                    rows, exact = int(est), False
+                else:
+                    rows, exact = conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0], True
+                approx = approx or not exact
+                total_bytes += size
+                total_rows += rows
+                if d is None and rows == 0:
+                    continue
+                parts.append({
+                    "name": name,
+                    "day": d.isoformat() if d else None,
+                    "rows": rows,
+                    "rows_exact": exact,
+                    "bytes": size,
+                })
+            oldest = conn.execute("SELECT min(ts) FROM logs").fetchone()[0]
+        return {
+            "partitions": parts,
+            "total_bytes": total_bytes,
+            "total_rows": total_rows,
+            "rows_approximate": approx,
+            "oldest_log": oldest.isoformat() if oldest else None,
+        }
 
     def insert_batch(self, lines: list[LogLine]) -> None:
         """Bulk-insert a batch in a single round trip. The indexer calls this so

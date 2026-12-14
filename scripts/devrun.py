@@ -1,7 +1,10 @@
 """Run the whole pipeline locally with one command: ingest API, indexer,
 alerter, dashboard, three sample services, and the log agent. Ctrl+C stops all.
 
-    python scripts/devrun.py
+    python scripts/devrun.py          # everything
+    python scripts/devrun.py --demo   # only the sample services + agent
+                                      # (used by docker compose, where the
+                                      # pipeline runs in its own containers)
 """
 from __future__ import annotations
 
@@ -14,11 +17,13 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
 
-COMPONENTS = [
+PIPELINE = [
     ["-m", "app", "ingest"],
     ["-m", "app", "indexer"],
     ["-m", "app", "alerter"],
     ["-m", "app", "dashboard"],
+]
+DEMO = [
     ["-m", "app", "sample", "api", "6", "0.04"],
     ["-m", "app", "sample", "worker", "3", "0.02"],
     ["-m", "app", "sample", "auth", "2", "0.05"],
@@ -28,9 +33,14 @@ COMPONENTS = [
 
 def main() -> None:
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    demo_only = "--demo" in sys.argv[1:]
+    components = DEMO if demo_only else PIPELINE + DEMO
     procs: list[subprocess.Popen] = []
-    print("starting pipeline… (Ctrl+C to stop)\n  dashboard → http://localhost:8080\n")
-    for args in COMPONENTS:
+    if demo_only:
+        print("starting sample services + agent", flush=True)
+    else:
+        print("starting pipeline… (Ctrl+C to stop)\n  dashboard → http://localhost:8080\n")
+    for args in components:
         procs.append(subprocess.Popen([PY, *args], cwd=ROOT))
         time.sleep(0.6)  # let ingest bind before the agent starts posting
 

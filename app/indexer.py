@@ -36,6 +36,24 @@ def drain_once(store: Store, bus: Bus, consumer: str = "indexer-1",
     return len(msgs)
 
 
+def maintain(store: Store) -> dict | None:
+    """Create upcoming day partitions and drop logs past retention. Never
+    raises: a failed cleanup must not stop log indexing."""
+    try:
+        days, source = store.retention(cfg.retention_days)
+        result = store.maintain(days)
+        if result["dropped"] or result["deleted_rows"]:
+            print(
+                f"retention ({days}d from {source}): dropped {len(result['dropped'])} day(s), "
+                f"deleted {result['deleted_rows']} stray row(s)",
+                flush=True,
+            )
+        return result
+    except Exception as e:  # noqa: BLE001
+        print(f"maintenance error (will retry): {e}", flush=True)
+        return None
+
+
 def run() -> None:
     store = Store(cfg.database_url)
     store.migrate()
@@ -52,7 +70,12 @@ def run() -> None:
     signal.signal(signal.SIGTERM, stop)
 
     print(f"indexer consuming {cfg.stream_key!r} as 'indexer-1'", flush=True)
+    maintain(store)
+    next_maintenance = time.monotonic() + cfg.maintenance_interval_seconds
     while running:
+        if time.monotonic() >= next_maintenance:
+            maintain(store)
+            next_maintenance = time.monotonic() + cfg.maintenance_interval_seconds
         try:
             drain_once(store, bus)
         except Exception as e:  # noqa: BLE001 - don't ack -> batch is redelivered

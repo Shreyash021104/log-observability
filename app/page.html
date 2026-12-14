@@ -50,7 +50,11 @@
   .muted { color:var(--muted); }
   .alerts-grid { display:grid; grid-template-columns:3fr 2fr; gap:20px; }
   .fired { color:var(--error); font-weight:600; }
-  @media (max-width:820px){ .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
+  .storage-cards { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:14px; }
+  .storage-cards .card .v { font-size:20px; }
+  .bar { display:inline-block; height:8px; background:var(--info); border-radius:3px; vertical-align:middle; min-width:2px; }
+  .ok { color:var(--accent); }
+  @media (max-width:820px){ .storage-cards{grid-template-columns:repeat(2,1fr);} .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
     .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
 </head>
@@ -124,6 +128,34 @@
       </div>
     </div>
   </div>
+
+  <div class="panel" id="storage-panel">
+    <h2>Storage and retention</h2>
+    <div class="storage-cards">
+      <div class="card"><div class="k">Disk used by logs</div><div class="v" id="s-bytes">–</div></div>
+      <div class="card"><div class="k">Logs stored</div><div class="v" id="s-rows">–</div></div>
+      <div class="card"><div class="k">Oldest log</div><div class="v" id="s-oldest">–</div></div>
+      <div class="card"><div class="k">Keep logs for</div><div class="v" id="s-retention">–</div></div>
+    </div>
+    <div class="controls">
+      <label>Keep logs for
+        <select id="s-days">
+          <option value="0">forever</option><option value="1">1 day</option><option value="3">3 days</option>
+          <option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option>
+          <option value="90">90 days</option><option value="365">365 days</option>
+        </select>
+      </label>
+      <button id="s-save" class="primary">Save</button>
+      <button id="s-env" title="Forget the dashboard value and use RETENTION_DAYS from the environment">Use env default</button>
+      <button id="s-clean" title="Drop expired days now instead of waiting for the indexer">Clean up now</button>
+    </div>
+    <div class="hint" id="s-hint"></div>
+    <div class="formerr" id="s-err"></div>
+    <div class="tablewrap" style="max-height:300px">
+      <table><thead><tr><th>Day (UTC)</th><th>Logs</th><th>Size</th><th>Deleted after</th></tr></thead>
+      <tbody id="s-parts"></tbody></table>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -184,7 +216,7 @@ async function adminFetch(url, opts = {}) {
   const send = () => fetch(url, { ...opts, headers: { "Content-Type":"application/json", ...(token() ? { Authorization: "Bearer "+token() } : {}) } });
   let r = await send();
   if (r.status === 401) {
-    const t = prompt("This dashboard requires an admin token to change alert rules (LOGSCOPE_ADMIN_TOKEN):");
+    const t = prompt("This dashboard requires an admin token to change alert rules or retention (LOGSCOPE_ADMIN_TOKEN):");
     if (!t) return r;
     saveToken(t.trim()); r = await send();
   }
@@ -263,14 +295,57 @@ function syncRuleServices(svcs) {
   sel.innerHTML = `<option value="">any service</option>` + svcs.map(s=>`<option ${s===cur?"selected":""}>${esc(s)}</option>`).join("");
 }
 
+// ---- storage and retention ----
+function fmtBytes(b){ const u=["B","KB","MB","GB","TB"]; let i=0; while(b>=1024 && i<u.length-1){ b/=1024; i++; } return (i?b.toFixed(1):b)+" "+u[i]; }
+function daysLabel(d){ return d === 0 ? "forever" : d === 1 ? "1 day" : d+" days"; }
+async function loadStorage() {
+  const r = await fetch("/api/storage"); if (!r.ok) return; const s = await r.json();
+  $("s-bytes").textContent = fmtBytes(s.total_bytes);
+  $("s-rows").textContent = (s.rows_approximate ? "~" : "") + s.total_rows.toLocaleString();
+  $("s-oldest").textContent = s.oldest_log ? new Date(s.oldest_log).toLocaleDateString() : "none";
+  $("s-retention").textContent = daysLabel(s.retention_days);
+  const sel = $("s-days");
+  if (document.activeElement !== sel) {
+    if (![...sel.options].some(o => +o.value === s.retention_days)) sel.add(new Option(daysLabel(s.retention_days), s.retention_days));
+    sel.value = String(s.retention_days);
+  }
+  const lc = s.last_cleanup;
+  $("s-hint").textContent = (s.retention_days === 0
+      ? "Logs are kept forever. Pick a number of days to cap disk use; whole days are dropped, which is instant in Postgres."
+      : `Logs older than ${daysLabel(s.retention_days)} are deleted a whole day at a time.`)
+    + ` Setting comes from ${s.retention_source === "env" ? "RETENTION_DAYS (env)" : "this dashboard"}.`
+    + (lc ? ` Last cleanup ${new Date(lc.at).toLocaleString()}: dropped ${lc.dropped.length} day(s), removed ${lc.deleted_rows} stray row(s).` : "");
+  const max = Math.max(1, ...s.partitions.map(p => p.bytes));
+  $("s-parts").innerHTML = s.partitions.slice().reverse().map(p => `<tr>
+    <td>${p.day ? esc(p.day) : '<span class="muted">other dates</span>'}</td>
+    <td>${p.rows_exact ? "" : "~"}${p.rows.toLocaleString()}</td>
+    <td><span class="bar" style="width:${Math.round(p.bytes/max*80)}px"></span> ${fmtBytes(p.bytes)}</td>
+    <td>${p.drops_after ? new Date(p.drops_after).toLocaleString() : '<span class="muted">never</span>'}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted" style="padding:16px;text-align:center">No log partitions yet.</td></tr>`;
+}
+async function storageAction(url, opts) {
+  $("s-err").textContent = "";
+  const r = await adminFetch(url, opts);
+  if (!r.ok) { $("s-err").textContent = errText(await r.json().catch(()=>null)); return; }
+  loadStorage();
+}
+$("s-save").addEventListener("click", () => {
+  const days = parseInt($("s-days").value, 10);
+  if (days > 0 && !confirm(`Delete logs older than ${daysLabel(days)}? Expired days are dropped at the next cleanup and cannot be recovered.`)) return;
+  storageAction("/api/storage/retention", { method:"PUT", body: JSON.stringify({ days }) });
+});
+$("s-env").addEventListener("click", () => storageAction("/api/storage/retention", { method:"PUT", body: JSON.stringify({ days: null }) }));
+$("s-clean").addEventListener("click", () => storageAction("/api/storage/cleanup", { method:"POST" }));
+
 function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
 ["q","service","level","range"].forEach(id => $(id).addEventListener("input", refresh));
-loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents();
+loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage();
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);
+setInterval(loadStorage, 30000);
 </script>
 </body>
 </html>

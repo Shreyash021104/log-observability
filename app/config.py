@@ -32,6 +32,13 @@ class Config:
     # reachable by anyone other than you.
     admin_token: str = os.getenv("LOGSCOPE_ADMIN_TOKEN", "")
 
+    # Retention: delete logs older than this many days (whole day partitions
+    # are dropped). 0 keeps logs forever, which is the safe default for an
+    # upgrade. A value saved from the dashboard's Storage panel wins over this.
+    retention_days: int = int(os.getenv("RETENTION_DAYS", "0"))
+    # How often the indexer creates upcoming partitions and enforces retention.
+    maintenance_interval_seconds: int = int(os.getenv("MAINTENANCE_INTERVAL_SECONDS", "600"))
+
     # Agent: where it remembers how far it has shipped each file, so a restart
     # resumes instead of skipping or re-sending lines.
     agent_state_file: str = os.getenv("AGENT_STATE_FILE", "logs/.agent-offsets.json")

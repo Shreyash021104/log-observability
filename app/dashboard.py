@@ -256,3 +256,56 @@ async def alerts_config():
             "webhook_set": bool(cfg.alert_webhook),
         },
     }
+
+
+# ---- storage and retention ---------------------------------------------
+
+class RetentionIn(BaseModel):
+    # null clears the dashboard value and falls back to RETENTION_DAYS.
+    days: Optional[int] = Field(default=None, ge=0, le=3650)
+
+
+def _storage_view() -> dict:
+    assert _store is not None
+    days, source = _store.retention(cfg.retention_days)
+    out = _store.storage()
+    out["retention_days"] = days
+    out["retention_source"] = source
+    out["env_retention_days"] = cfg.retention_days
+    out["last_cleanup"] = _store.get_setting("last_cleanup")
+    out["maintenance_interval_seconds"] = cfg.maintenance_interval_seconds
+    # When each day will be dropped, so nobody is surprised by a deletion.
+    for p in out["partitions"]:
+        if p["day"] and days > 0:
+            end = datetime.fromisoformat(p["day"]).replace(tzinfo=timezone.utc) + timedelta(days=1)
+            p["drops_after"] = (end + timedelta(days=days)).isoformat()
+        else:
+            p["drops_after"] = None
+    return out
+
+
+@app.get("/api/storage")
+async def storage():
+    """Disk used by logs, rows per day, oldest log, and the retention policy."""
+    return _storage_view()
+
+
+@app.put("/api/storage/retention", dependencies=[Depends(require_admin)])
+async def set_retention(body: RetentionIn):
+    """Change how many days of logs are kept (0 = forever). Takes effect at the
+    indexer's next cleanup, or right away with POST /api/storage/cleanup."""
+    assert _store is not None
+    if body.days is None:
+        _store.delete_setting("retention_days")
+    else:
+        _store.set_setting("retention_days", body.days)
+    return _storage_view()
+
+
+@app.post("/api/storage/cleanup", dependencies=[Depends(require_admin)])
+async def cleanup_now():
+    """Run partition upkeep and retention immediately and report what changed."""
+    assert _store is not None
+    days, _ = _store.retention(cfg.retention_days)
+    result = _store.maintain(days)
+    return {"result": result, "storage": _storage_view()}

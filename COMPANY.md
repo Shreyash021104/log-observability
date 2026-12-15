@@ -26,16 +26,16 @@ Open source (MIT). No paid tier today. Running cost for a user is one Postgres a
 
 ## Leadership status
 
-| Seat | Status (2026-12-15) | Top risk |
+| Seat | Status (2026-12-16) | Top risk |
 |---|---|---|
-| CEO | v1.3.0: API keys for ingest and reads; 0 stars, 0 forks | Still unlaunched: no release, no LAUNCH.md |
-| CPO | Agents on other machines can now ship logs safely | No way to see a log's `fields` or jump to its trace |
-| CTO | 81 tests pass; agent holds lines on 401/403; key check is in-memory | Single indexer; no load test numbers |
-| CISO | Per-scope keys, hashed, revocable; reads lockable; no known vulnerable deps | No TLS of our own (relies on a reverse proxy); no per-key rate limit |
-| COO | CI `test` and `compose` jobs, both on Redis 8; compose checks auth defaults | No tagged release, no image publishing |
-| CMO | README has a sourced comparison table and API keys section | No LAUNCH.md yet |
-| CFO | About 430 bytes per log line; locked ingest stops strangers filling the disk | One key can still flood ingest; no throughput number |
-| GC | Read keys give access control over logs with personal data | Name conflict with Novel Bits "LogScope" |
+| CEO | v1.4.0: log detail drawer; 0 stars, 0 forks | Still unlaunched: no release, no LAUNCH.md |
+| CPO | Click a log to see fields, context and its whole trace; links are shareable | No plain-text or Docker log parsers in the agent |
+| CTO | 106 tests pass; trace lookups indexed (0.2 ms on 200k rows) | Single indexer; no throughput numbers |
+| CISO | New read endpoints behind the read-key lock; links never carry keys; no known vulnerable deps | No TLS of our own; no per-key rate limit |
+| COO | CI `test` and `compose` green; CODE_OF_CONDUCT.md added | No tagged release, no image publishing |
+| CMO | README has a real drawer screenshot and API examples | No LAUNCH.md yet |
+| CFO | 378 bytes per line measured on 200k rows (trace index is 41 of them) | One key can still flood ingest |
+| GC | Code of conduct in place; share links reveal only what the reader can already read | Name conflict with Novel Bits "LogScope" |
 
 ## Roadmap (prioritized)
 
@@ -44,14 +44,15 @@ Open source (MIT). No paid tier today. Running cost for a user is one Postgres a
 3. [x] One-command `docker compose up` quick start with sample services [COO] (2026-12-14)
 4. [x] Retention: daily partitions and `RETENTION_DAYS` auto-drop, shown in the UI [CFO/GC] (2026-12-14)
 5. [x] API keys for the ingest API and read access, per-agent keys [CISO] (2026-12-15)
-6. [ ] Log detail drawer: show `fields`, filter by trace ID with one click [CPO] (next)
+6. [x] Log detail drawer: fields with ＋/− filters, context lines, whole-trace view, shareable links, field filters in alert rules [CPO] (2026-12-16)
 7. [ ] Accept plain-text and Docker/journald logs in the agent (parsers) [CPO]
 8. [ ] Load test: sustained logs/second on a laptop, published in README [CTO/CFO]
 9. [ ] Live tail mode in the explorer [CMO]
 10. [ ] Alert notifications: recovery message and per-rule templates [CPO]
 11. [ ] Container image publishing workflow (GHCR) [COO]
-12. [ ] LAUNCH.md drafts [CMO] (comparison table done 2026-12-15)
+12. [ ] LAUNCH.md drafts [CMO] (next)
 13. [ ] Per-key ingest rate limits so one sender cannot fill the disk [CFO]
+14. [ ] "Open in Jaeger/Tempo" link from a trace ID (configurable URL template) [CPO]
 
 ## Launch readiness checklist
 
@@ -62,10 +63,10 @@ Open source (MIT). No paid tier today. Running cost for a user is one Postgres a
 - [x] README as landing page: pitch, real demo, usage, comparison with sources [CPO/CMO] (comparison table added 2026-12-15)
 - [x] SECURITY.md, Dependabot, least-privilege CI token, no secrets in repo, known vulnerabilities fixed [CISO]
 - [x] Branch protection on main requiring CI status checks only (no required reviews) [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md, issue and PR templates (done 2026-12-14), 3-5 good first issues [COO/CMO]
-- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG at 1.2.0; release needs Shreyash's approval)
+- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md (done 2026-12-16), issue and PR templates (done 2026-12-14), 3-5 good first issues [COO/CMO]
+- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG at 1.4.0; release needs Shreyash's approval)
 - [ ] Package or container publishing workflow prepared [COO]
-- [ ] Cost and business model section with real numbers [CFO] (bytes per log measured; throughput pending)
+- [ ] Cost and business model section with real numbers [CFO] (bytes per log measured: 378 on 200k rows; throughput pending)
 - [ ] Repo description, homepage and topics set via the API [CMO] (homepage missing)
 - [ ] LAUNCH.md drafted per the social post rules [CMO]
 
@@ -75,7 +76,7 @@ Launch ready: **no** (8 of 13).
 
 - **Name.** "LogScope" is also the name of a firmware log viewer by Novel Bits ([docs](https://docs.novelbits.io/logscope/features/log-viewer/)). Keep it, or rename? (The Python package is already called `logpipe`.)
 - **Homepage URL** for the repo, if any.
-- **First release:** approve tagging v1.3.0 as the first GitHub release.
+- **First release:** approve tagging v1.4.0 as the first GitHub release.
 - **Dependabot PRs #2 to #9** (opened 2026-12-09): review and merge or close them; the team does not merge PRs it did not open.
 
 ## Sources
@@ -95,9 +96,16 @@ Launch ready: **no** (8 of 13).
 - Redis licenses: https://redis.io/legal/licenses/
 - pip-audit result for certifi: PYSEC-2026-4320 (run locally 2026-12-10)
 
+- Grafana Explore log details and log context: https://grafana.com/docs/grafana/latest/explore/logs-integration/
+- SigNoz logs explorer (filter for/out value, Context tab): https://signoz.io/docs/product-features/logs-explorer
+- SigNoz trace and log correlation: https://signoz.io/docs/traces-management/guides/correlate-traces-and-logs/
+- Datadog log side panel (include/exclude values, view in context): https://docs.datadoghq.com/logs/explorer/side_panel/
+- pip-audit result 2026-12-16: no known vulnerabilities
+
 ## Decision Log
 
 - **2026-12-09: Branch protection.** Shreyash approved running this repo without required PR approvals (approving review count 0) while keeping the required CI status checks.
 - **2026-12-10 02:10 IST: Custom alert rules.** Shipped search-based alert rules end to end, bundled with the agent no-loss fix (CTO blocker) and security fixes (CISO). COO wanted the compose quick start first; it is next. [Minutes](meetings/2026-12-10-0210.md)
 - **2026-12-14 18:11 IST: Retention and one-command quick start.** Logs partitioned by day with `RETENTION_DAYS` and a Storage panel (CFO/GC/CTO), bundled with `docker compose up` booted in CI (COO). Default stays keep-forever outside compose so upgrades never delete data. CISO's ingest API keys are next. [Minutes](meetings/2026-12-14-1811.md)
 - **2026-12-15 10:10 IST: API keys.** Per-scope ingest and read keys with a dashboard panel, hashed at rest, revocable, lock-on-first-key so upgrades break nothing (CISO/GC), with the agent fixed to hold lines on 401/403 (CTO blocker). Bundled the sourced README comparison table (CMO). CPO's log detail drawer is next. [Minutes](meetings/2026-12-15-1010.md)
+- **2026-12-16 02:10 IST: Log detail drawer.** Click a log to see its fields (＋/− filters), the lines around it, and its whole trace across services; explorer state is a shareable link; alert rules accept field filters (CPO). CFO's index cost concern settled by measurement (41 bytes per line, 14.5 ms to 0.2 ms). Bundled CODE_OF_CONDUCT.md. CMO's LAUNCH.md is next. [Minutes](meetings/2026-12-16-0210.md)

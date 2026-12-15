@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
+### Added
+- **Log detail drawer.** Click any log in the explorer to see every field,
+  the 25 lines around it (same service or all services), and every log of its
+  trace across services with millisecond offsets. Copy the log as JSON.
+- **Field filters.** ＋ keeps only logs with a field value, − hides them. They
+  show as removable chips and work at `GET /api/search?field=k=v&exclude=k=v`.
+  `trace=ID` filters the explorer to one trace.
+- **Shareable links.** The explorer's search, filters and open log live in the
+  URL, and "Copy link" copies it. Links never contain a key or token.
+- **Alert rules on field values.** Rules accept `fields` (for example
+  `{"status": "502"}`); "Alert on this search" carries ＋ filters into the rule.
+- `GET /api/logs/{id}`, `GET /api/logs/{id}/context`, `GET /api/traces/{trace_id}`,
+  all behind the read-key lock.
+- Index on `trace_id` (created on startup; on a very large existing table this
+  first startup takes longer while Postgres builds it).
+- CODE_OF_CONDUCT.md.
+
+### Changed
+- Sample services emit requests of 2 to 3 lines sharing a trace ID and a
+  `request_id`; their rate argument is now requests per second, so the demo
+  writes about 2.7 times more lines than before (debug requests are 2 lines, the rest 3).
+- Search results with the same timestamp are ordered by id (newest first).
+
+### Fixed
+- Sample log lines no longer each get an unrelated trace ID, which made the
+  trace column meaningless in the demo.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added

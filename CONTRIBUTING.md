@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in improving LogScope!
+Thanks for your interest in improving LogScope! Please read the [Code of Conduct](CODE_OF_CONDUCT.md) first.
 
 ## Getting set up
 

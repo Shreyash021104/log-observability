@@ -74,6 +74,49 @@ Notes:
 - The original env-configured rule (`ALERT_THRESHOLD` errors in
   `ALERT_WINDOW_SECONDS`) still runs as the built-in rule and shows up in history.
 
+## Follow one request from a log line
+
+Click any log in the explorer to open its details:
+
+- **Fields.** Every field the log carried (`status`, `request_id`,
+  `latency_ms`, anything your app writes), with **＋** to keep only logs with
+  that value and **−** to hide them. Filters show as chips above the explorer.
+- **Context.** The 25 lines logged just before and after it by the same
+  service, or by every service with one checkbox. Like scrolling a `tail`
+  around the error.
+- **Trace.** Every log with the same `trace_id`, across services, oldest first,
+  with milliseconds since the first line. Not limited by the time range.
+- **Copy link** and **Copy JSON.** The link holds the search, the filters and
+  the open log (never your key), so a teammate opens exactly what you see.
+
+<p align="center">
+  <img src="docs/log-details.png" alt="Log detail drawer on the Trace tab: three logs of one request with +0, +40 and +75 ms offsets" width="100%" />
+  <br>
+  <em>Real screenshot from a local run: an error opened from the explorer, its request shown as a 75 ms trace.</em>
+</p>
+
+Field filters also work in alert rules. Press **＋** on `status = 502`, then
+**Alert on this search**, and the rule only counts those logs.
+
+```bash
+curl "localhost:8080/api/search?range=1h&field=status=502&exclude=region=test"
+curl "localhost:8080/api/logs/1210?ts=2026-12-15T20:47:38.58278Z"            # one log
+curl "localhost:8080/api/logs/1210/context?before=10&after=10&scope=all"     # lines around it
+curl "localhost:8080/api/traces/c60ccda33e0a5f1b"                            # the whole request
+curl -X POST localhost:8080/api/alerts/rules -H 'Content-Type: application/json' \
+  -d '{"name":"Bad gateway","service":"checkout","threshold":10,"fields":{"status":"502"}}'
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/search?field=k=v&exclude=k=v&trace=ID` | Explorer search with exact field filters (up to 10 each) and a trace filter |
+| `GET /api/logs/{id}?ts=` | One log. `ts` (from the search result) makes Postgres read one day's partition |
+| `GET /api/logs/{id}/context` | `before`/`after` (max 200 each), `scope=service` (default) or `all` |
+| `GET /api/traces/{trace_id}` | All logs of a trace, oldest first, with services, error count and duration (max 5000 lines) |
+
+Trace lookups use a `trace_id` index: on 200,000 rows a lookup took 14.5 ms
+without it and 0.2 ms with it, for about 41 extra bytes per log line.
+
 ## Keep disk use bounded (retention)
 
 Logs are stored in one Postgres partition per UTC day. Retention drops whole
@@ -348,8 +391,9 @@ python -m app agent               # tail logs/*.log → ingest
   the only component that would change.
 - **Multiple indexer replicas** — the consumer group already load-balances across
   consumers, so this is horizontal out of the box.
-- **Trace correlation**: every log already carries a `trace_id`, so linking to the
-  distributed traces is a join away.
+- **Trace correlation**: every log already carries a `trace_id` and the dashboard
+  groups a request's logs by it; linking out to a tracing backend (Jaeger, Tempo)
+  is the next step.
 
 ## License
 

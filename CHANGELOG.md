@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **API keys.** Create, list and revoke keys in a new dashboard panel or at
+  `GET/POST /api/keys` and `DELETE /api/keys/{id}` (admin token required).
+  Two scopes: `ingest` keys can only send logs, `read` keys can only view them.
+  The first ingest key locks the ingest API; the first read key locks every
+  read endpoint. Keys are shown once and stored as SHA-256 hashes, with a
+  "last used" time.
+- Keys are accepted as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+- `REQUIRE_INGEST_KEY`, `LOGSCOPE_API_KEY` (agent and spike script) and
+  `KEY_CACHE_SECONDS` settings; `GET /api/auth` reports what is locked.
+- Header badges show whether ingest and reads are open or need a key.
+- README comparison table against Loki, SigNoz and OpenObserve.
+
+### Changed
+- The agent treats 401/403 as "fix the key", not "bad batch": it holds the
+  lines and retries instead of skipping them.
+- The ingest API answers 503 if it cannot load the key list, so it never
+  accepts or drops logs while unsure whether a key is required.
+- CI's test job uses Redis 8, matching docker compose.
+
+### Fixed
+- Comparing a non-ASCII admin token no longer raises a server error.
+
 ## [1.2.0] - 2026-12-14
 
 ### Added

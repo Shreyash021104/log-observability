@@ -4,8 +4,9 @@
 # The "demo" service runs three fake services plus the shipping agent so the
 # dashboard has data right away. Run without it:  docker compose up --build --scale demo=0
 #
-# Ports are published on 127.0.0.1 only: there is no login on the dashboard
-# except the optional LOGSCOPE_ADMIN_TOKEN for changes.
+# Ports are published on 127.0.0.1 only. To expose LogScope, start it with
+# LOGSCOPE_ADMIN_TOKEN=<long random string> and create API keys in the
+# dashboard: the first ingest key locks ingest, the first read key locks reads.
 
 x-app: &app
   build: .
@@ -19,6 +20,8 @@ x-app: &app
     DASHBOARD_HOST: 0.0.0.0
     RETENTION_DAYS: ${RETENTION_DAYS:-7}
     LOGSCOPE_ADMIN_TOKEN: ${LOGSCOPE_ADMIN_TOKEN:-}
+    REQUIRE_INGEST_KEY: ${REQUIRE_INGEST_KEY:-false}
+    LOGSCOPE_API_KEY: ${LOGSCOPE_API_KEY:-}
     ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
   depends_on:
     migrate:

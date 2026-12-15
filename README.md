@@ -16,7 +16,8 @@ plus three fake services and the shipping agent so there is data to look at
 right away. Logs are kept for 7 days (`RETENTION_DAYS=7 docker compose up` to
 change it). Leave out the demo data with `docker compose up --build --scale demo=0`
 and point your own agent at `http://localhost:8081/ingest`. Ports listen on
-127.0.0.1 only. Nothing leaves your machine. CI boots this exact stack on every
+127.0.0.1 only, and nothing leaves your machine. To expose it, see
+[API keys](#lock-it-down-with-api-keys). CI boots this exact stack on every
 pull request and checks that logs become searchable.
 
 <p align="center">
@@ -112,6 +113,78 @@ Details that matter:
   its day comes, it moves into that day's partition.
 - In a local test, 12,929 demo log lines used 5.5 MB including the full-text
   index, about 430 bytes per line. Your number depends on message length.
+
+## Lock it down with API keys
+
+Running LogScope beyond localhost? Start it with an admin token, then create
+keys in the **API keys** panel:
+
+```bash
+LOGSCOPE_ADMIN_TOKEN=$(openssl rand -hex 24) docker compose up --build
+```
+
+- **Ingest keys** can only send logs. Give each agent or service its own, so a
+  leaked key can be revoked without touching the others. The first ingest key
+  locks the ingest API.
+- **Read keys** can only view logs (search, charts, rules, storage). The first
+  read key locks every read endpoint; the dashboard then asks for a key.
+- The **admin token** can do everything, including managing keys.
+
+<p align="center">
+  <img src="docs/api-keys.png" alt="API keys panel: a newly created ingest key shown once with agent and curl examples, and a table of keys with scope, prefix, created, last used and revoke buttons" width="100%" />
+  <br>
+  <em>Real screenshot from a local run. A new key is shown once with copy-paste examples; the table shows each key's scope and when it was last used.</em>
+</p>
+
+Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`:
+
+```bash
+LOGSCOPE_API_KEY=lsk_... INGEST_URL=http://logs.internal:8081/ingest python -m app agent /var/log/app.log
+curl -X POST localhost:8081/ingest -H "X-API-Key: lsk_..." -d '{"service":"api","message":"hi"}'
+curl "localhost:8080/api/search?q=timeout" -H "Authorization: Bearer lsk_..."
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/auth` | Public: whether ingest and reads are locked |
+| `GET /api/keys` | List keys (name, scope, prefix, created, last used, revoked) |
+| `POST /api/keys` | `{"name": "checkout agent", "scope": "ingest"}`; the response holds the key, shown only this once |
+| `DELETE /api/keys/{id}` | Revoke a key |
+
+How it behaves:
+
+- **Upgrades break nothing.** With no keys, ingest and reads stay open, exactly
+  as before. Set `REQUIRE_INGEST_KEY=true` to lock ingest even before the first key.
+- **Only a hash is stored.** Postgres keeps a SHA-256 hash and a 12-character
+  prefix, so a copy of the database does not contain any working key.
+- **Revoking is fast.** The ingest API keeps the key list in memory and
+  re-reads it every `KEY_CACHE_SECONDS` (default 5), so checking a key costs no
+  database query per request, and a revoked key stops working within seconds.
+- **No log is dropped over a key problem.** If the agent's key is missing or
+  revoked, it holds the lines and retries until you set a valid one. In a local
+  run, an agent ran without a key for about 20 seconds after ingest was locked,
+  then was restarted with a key: all 279 lines written since it first started
+  reached Postgres.
+- **Fails closed.** If the ingest API cannot load the key list (Postgres down),
+  it answers 503, which the agent retries.
+- Keys travel in a header, so put TLS in front of any port you expose.
+
+## How it compares
+
+All three are far more capable. LogScope is for small teams that already run
+Postgres and want to read the whole system in an afternoon.
+
+| | LogScope | Grafana Loki | SigNoz | OpenObserve |
+|---|---|---|---|---|
+| Storage you run | Postgres + Redis | Object storage or filesystem, Loki's own index | ClickHouse | Its own storage (local disk or object storage) |
+| Query | Web-search syntax (`"exact phrase" -exclude`) | LogQL | Query builder, ClickHouse SQL | SQL, PromQL |
+| Ingest auth | Built-in per-agent ingest keys, revocable | None built in: "You must run an authenticating reverse proxy" ([docs](https://grafana.com/docs/loki/v3.6.x/operations/authentication/)) | Ingestion keys in Cloud and Self-Hosted Enterprise; Community Edition "does not need them" ([docs](https://signoz.io/docs/ingestion/signoz-cloud/keys/)) | Org-level ingestion tokens, ingest-only, can be disabled ([docs](https://openobserve.ai/docs/user-guide/account-administration/identity-and-access-management/ingestion-tokens/)) |
+| Alert on a log search | Yes, from any search ([above](#alert-on-any-search)) | Ruler with LogQL rules ([docs](https://grafana.com/docs/loki/latest/alert/)) | Log-based alerts ([docs](https://signoz.io/docs/alerts-management/log-based-alerts)) | Scheduled alerts ([docs](https://openobserve.ai/docs/user-guide/analytics/alerts/scheduled-alerts/)) |
+| Retention default | Forever; 7 days in compose | Forever unless enabled ([docs](https://grafana.com/docs/loki/latest/operations/storage/retention/)) | Configurable | 3650 days ([docs](https://openobserve.ai/docs/administration/configuration/environment-variables/)) |
+| Metrics and traces | No (logs only) | Via Grafana stack | Yes | Yes |
+
+Linked cells were checked against each project's docs on 2026-12-15; storage, query and
+metrics rows are general descriptions, so check the projects' docs for details.
 
 ## The problem this is built around
 
@@ -225,7 +298,10 @@ python scripts/migrate.py
 python -m pytest -q
 ```
 
-They cover: retention and day partitions (upgrade from an unpartitioned table keeps
+They cover: API keys (key shown once and stored as a hash, admin token needed to
+manage keys, first ingest key locks ingest, first read key locks reads, scopes
+cannot be mixed, revocation, last-used tracking, 503 when the key list is
+unavailable, agent holds lines on 401/403), retention and day partitions (upgrade from an unpartitioned table keeps
 every row and id, expired days dropped, odd timestamps routed and later moved, retention
 0 keeps everything, storage API and admin token), custom alert rules (search/service/level matching, firing, persisted
 cooldown, paused rules, history), the alert rules HTTP API (validation, admin token,

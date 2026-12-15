@@ -28,7 +28,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
       redis:
-        image: redis:7-alpine
+        image: redis:8-alpine
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -88,6 +88,15 @@ jobs:
           assert len([p for p in s['partitions'] if p['day']]) >= 3, s['partitions']
           assert s['total_rows'] > 0
           print('storage ok:', s['total_rows'], 'rows,', s['total_bytes'], 'bytes')
+          "
+
+      - name: Check auth defaults (open until the first key exists)
+        run: |
+          curl -fsS http://127.0.0.1:8080/api/auth | python3 -c "
+          import sys, json
+          a = json.load(sys.stdin)
+          assert a['ingestLocked'] is False and a['readLocked'] is False, a
+          print('auth ok:', a)
           "
 
       - name: Logs on failure

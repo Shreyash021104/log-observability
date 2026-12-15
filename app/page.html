@@ -60,6 +60,23 @@
   .newkey code { font-family:ui-monospace,monospace; font-size:13px; word-break:break-all; color:var(--accent); }
   .newkey pre { background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; font-size:12px; margin:10px 0 0; white-space:pre-wrap; }
   #authbar { font-size:12px; color:var(--muted); margin-left:auto; display:flex; gap:8px; align-items:center; }
+  #rows tr { cursor:pointer; } #rows tr:hover td { background:rgba(110,231,183,.05); } #rows tr.sel td { background:rgba(110,231,183,.10); }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:-4px 0 10px; }
+  .chip { display:inline-flex; gap:6px; align-items:center; font-size:12px; border:1px solid var(--border); border-radius:12px; padding:2px 4px 2px 10px; font-family:ui-monospace,monospace; }
+  .chip.not { border-color:rgba(255,92,92,.5); } .chip button { border:0; background:none; padding:0 6px; color:var(--muted); font-size:14px; line-height:1; }
+  #drawer { position:fixed; top:0; right:0; bottom:0; width:min(560px,100vw); background:var(--panel); border-left:1px solid var(--border);
+            box-shadow:-12px 0 30px rgba(0,0,0,.4); transform:translateX(105%); transition:transform .15s ease; z-index:20; display:flex; flex-direction:column; }
+  #drawer.open { transform:none; }
+  #drawer .dh { padding:14px 16px; border-bottom:1px solid var(--border); display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  #drawer .db { padding:14px 16px; overflow:auto; flex:1; }
+  #drawer pre.m { white-space:pre-wrap; word-break:break-word; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; margin:0 0 12px; font-size:13px; }
+  .tabs { display:flex; gap:4px; margin:4px 0 12px; border-bottom:1px solid var(--border); }
+  .tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; background:none; color:var(--muted); }
+  .tabs button.on { color:var(--fg); border-bottom-color:var(--accent); }
+  .kv td:first-child { color:var(--muted); font-family:ui-monospace,monospace; white-space:nowrap; width:1%; }
+  .kv td.v { font-family:ui-monospace,monospace; word-break:break-all; } .kv td.a { white-space:nowrap; width:1%; text-align:right; }
+  .lines td { font-size:12px; } .lines tr.anchor td { background:rgba(110,231,183,.12); } .lines tr[data-id] { cursor:pointer; }
+  .off { color:var(--muted); font-family:ui-monospace,monospace; white-space:nowrap; text-align:right; }
   @media (max-width:820px){ .storage-cards{grid-template-columns:repeat(2,1fr);} .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
     .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
@@ -97,7 +114,10 @@
       <select id="service"><option value="">all services</option></select>
       <select id="level"><option value="">all levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select>
       <button id="alert-from-search" title="Create an alert rule that fires when this search gets too many hits">Alert on this search</button>
+      <button id="copy-link" title="Copy a link to this exact search (and the open log, if any)">Copy link</button>
     </div>
+    <div class="chips" id="chips"></div>
+    <div class="hint" style="margin-top:-6px">Click a log to see all its fields, the lines around it, and every log from the same request (trace).</div>
     <div class="tablewrap">
       <table><thead><tr><th>Time</th><th>Service</th><th>Level</th><th>Message</th><th>Trace</th></tr></thead>
       <tbody id="rows"></tbody></table>
@@ -117,6 +137,7 @@
         <option value="60">in 1m</option><option value="300" selected>in 5m</option><option value="900">in 15m</option>
         <option value="3600">in 1h</option><option value="86400">in 24h</option>
       </select>
+      <div class="wide muted" id="r-fields-note" hidden></div>
       <input type="url" id="r-webhook" class="wide" placeholder="Webhook URL (Slack/Discord-compatible, optional; empty = print to alerter stdout)" maxlength="500" />
       <div class="acts"><button type="submit" class="primary">Add rule</button></div>
     </form>
@@ -189,6 +210,40 @@
   </div>
 </div>
 
+<aside id="drawer" aria-label="Log details" aria-hidden="true">
+  <div class="dh">
+    <span id="d-level"></span><b class="svc" id="d-service"></b><span class="ts" id="d-time"></span>
+    <span style="margin-left:auto;display:flex;gap:6px">
+      <button class="small" id="d-copyjson" title="Copy this log as JSON">Copy JSON</button>
+      <button class="small" id="d-link" title="Copy a link that opens this log">Copy link</button>
+      <button class="small" id="d-close" title="Close (Esc)">✕</button>
+    </span>
+  </div>
+  <div class="db">
+    <pre class="m" id="d-message"></pre>
+    <div class="tabs">
+      <button data-tab="fields" class="on">Fields</button>
+      <button data-tab="context">Context</button>
+      <button data-tab="trace" id="d-tracetab">Trace</button>
+    </div>
+    <div id="tab-fields">
+      <div class="hint">＋ keeps only logs with this value, − hides them. Filters show as chips above the explorer and travel in copied links.</div>
+      <table class="kv"><tbody id="d-fields"></tbody></table>
+    </div>
+    <div id="tab-context" hidden>
+      <div class="controls">
+        <label><input type="checkbox" id="d-ctx-all" /> include other services</label>
+        <span class="muted" id="d-ctx-note"></span>
+      </div>
+      <table class="lines"><tbody id="d-context"></tbody></table>
+    </div>
+    <div id="tab-trace" hidden>
+      <div class="hint" id="d-trace-sum"></div>
+      <table class="lines"><thead><tr><th>+ms</th><th>Service</th><th>Level</th><th>Message</th></tr></thead><tbody id="d-trace"></tbody></table>
+    </div>
+  </div>
+</aside>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let volChart, errChart;
@@ -249,16 +304,191 @@ async function loadStats() {
 
 function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
+// ---- explorer filters beyond the search box: field values and one trace ----
+// filters.fields / filters.exclude are {key: value}; filters.trace is a string.
+const filters = { fields:{}, exclude:{}, trace:"" };
+let lastRows = [];
+function searchParams() {
+  const p = new URLSearchParams({ range:$("range").value, q:$("q").value, service:$("service").value, level:$("level").value });
+  if (filters.trace) p.append("trace", filters.trace);
+  for (const [k,v] of Object.entries(filters.fields)) p.append("field", k+"="+v);
+  for (const [k,v] of Object.entries(filters.exclude)) p.append("exclude", k+"="+v);
+  return p;
+}
+function renderChips() {
+  const chips = [];
+  if (filters.trace) chips.push(`<span class="chip">trace = ${esc(filters.trace)}<button data-chip="trace" title="Remove">×</button></span>`);
+  for (const [k,v] of Object.entries(filters.fields)) chips.push(`<span class="chip">${esc(k)} = ${esc(v)}<button data-chip="fields" data-k="${esc(k)}" title="Remove">×</button></span>`);
+  for (const [k,v] of Object.entries(filters.exclude)) chips.push(`<span class="chip not">${esc(k)} ≠ ${esc(v)}<button data-chip="exclude" data-k="${esc(k)}" title="Remove">×</button></span>`);
+  if (chips.length > 1) chips.push(`<span class="chip" style="padding-right:10px;cursor:pointer" data-chip="all">clear all</span>`);
+  $("chips").innerHTML = chips.join("");
+}
+$("chips").addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-chip]"); if (!el) return;
+  const kind = el.dataset.chip;
+  if (kind === "all") { filters.fields = {}; filters.exclude = {}; filters.trace = ""; }
+  else if (kind === "trace") filters.trace = "";
+  else delete filters[kind][el.dataset.k];
+  filtersChanged();
+});
+function addFilter(kind, k, v) {
+  if (kind === "column") { $(k).value = v; }        // service/level are columns with dropdowns
+  else if (kind === "trace") { filters.trace = v; }
+  else {
+    const other = kind === "fields" ? "exclude" : "fields";
+    if (filters[other][k] === v) delete filters[other][k];
+    filters[kind][k] = v;
+  }
+  filtersChanged();
+}
+function filtersChanged() { renderChips(); saveHash(); loadLogs(); }
+
 async function loadLogs() {
-  const p = new URLSearchParams({ range:$("range").value, q:$("q").value, service:$("service").value, level:$("level").value, limit:"150" });
+  const p = searchParams(); p.set("limit", "150");
   const rows = await apiJson("/api/search?"+p, []);
-  $("rows").innerHTML = rows.map(x => `<tr>
+  lastRows = rows;
+  $("rows").innerHTML = rows.map((x, i) => `<tr data-i="${i}"${openLog && openLog.id === x.id ? ' class="sel"' : ""}>
     <td class="ts">${new Date(x.time).toLocaleTimeString()}</td>
     <td class="svc">${esc(x.service)}</td>
     <td><span class="lvl ${esc(x.level)}">${esc(x.level)}</span></td>
     <td class="msg">${esc(x.message)}</td>
     <td class="tid">${esc(x.trace_id||"")}</td></tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted);padding:20px;text-align:center">No matching logs</td></tr>`;
 }
+$("rows").addEventListener("click", (ev) => {
+  const tr = ev.target.closest("tr[data-i]"); if (!tr) return;
+  if (getSelection && String(getSelection()).length) return;   // let people select text
+  showLog(lastRows[+tr.dataset.i]);
+});
+
+// ---- log detail drawer ----
+let openLog = null, drawerTab = "fields";
+function fmtFull(iso){ const d = new Date(iso); return d.toLocaleString() + "." + String(d.getMilliseconds()).padStart(3,"0"); }
+async function openLogById(id, ts) {
+  const r = await api(`/api/logs/${encodeURIComponent(id)}?ts=${encodeURIComponent(ts||"")}`);
+  if (!r.ok) { alert(r.status === 404 ? "That log is no longer stored (retention may have removed it)." : "Could not load that log."); return; }
+  showLog(await r.json());
+}
+function showLog(x) {
+  openLog = x;
+  $("d-level").innerHTML = `<span class="lvl ${esc(x.level)}">${esc(x.level)}</span>`;
+  $("d-service").textContent = x.service;
+  $("d-time").textContent = fmtFull(x.time);
+  $("d-time").title = x.time;
+  $("d-message").textContent = x.message;
+  const row = (k, v, cls="") => `<tr><td>${esc(k)}</td><td class="v ${cls}">${esc(v)}</td><td class="a">
+      <button class="small" data-f="fields" data-k="${esc(k)}" data-v="${esc(v)}" title="Only logs where ${esc(k)} = this">＋</button>
+      <button class="small" data-f="exclude" data-k="${esc(k)}" data-v="${esc(v)}" title="Hide logs where ${esc(k)} = this">−</button></td></tr>`;
+  const keys = Object.keys(x.fields || {}).sort();
+  const col = (k, v) => `<tr><td>${esc(k)}</td><td class="v">${esc(v)}</td><td class="a">
+      <button class="small" data-f="column" data-k="${esc(k)}" data-v="${esc(v)}" title="Set the ${esc(k)} filter to this">＋</button></td></tr>`;
+  $("d-fields").innerHTML = col("service", x.service) + col("level", x.level)
+    + (x.trace_id ? `<tr><td>trace_id</td><td class="v">${esc(x.trace_id)}</td><td class="a">
+        <button class="small" data-f="trace" data-k="trace" data-v="${esc(x.trace_id)}" title="Only this trace in the explorer">＋</button>
+        <button class="small" data-tabjump="trace" title="Show the whole trace">Trace</button></td></tr>` : "")
+    + keys.map(k => row(k, x.fields[k])).join("")
+    + (keys.length ? "" : `<tr><td colspan="3" class="muted">This log has no extra fields.</td></tr>`)
+    + `<tr><td>id</td><td class="v muted" colspan="2">${esc(x.id)}</td></tr>`;
+  $("d-tracetab").disabled = !x.trace_id;
+  if (drawerTab === "trace" && !x.trace_id) drawerTab = "fields";
+  $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
+  setTab(drawerTab);
+  document.querySelectorAll("#rows tr").forEach(tr => tr.classList.toggle("sel", lastRows[+tr.dataset.i]?.id === x.id));
+  saveHash();
+}
+function closeDrawer() {
+  openLog = null; $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true");
+  document.querySelectorAll("#rows tr.sel").forEach(tr => tr.classList.remove("sel"));
+  saveHash();
+}
+function setTab(t) {
+  drawerTab = t;
+  document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  ["fields","context","trace"].forEach(n => $("tab-"+n).hidden = n !== t);
+  if (t === "context") loadContext();
+  if (t === "trace") loadTrace();
+}
+function lineRow(l, opts={}) {
+  return `<tr data-id="${l.id}" data-ts="${esc(l.time)}"${opts.anchor ? ' class="anchor"' : ""}>
+    <td class="off">${opts.off ?? new Date(l.time).toLocaleTimeString()}</td>
+    <td class="svc">${esc(l.service)}</td><td><span class="lvl ${esc(l.level)}">${esc(l.level)}</span></td>
+    <td class="msg">${esc(l.message)}</td></tr>`;
+}
+async function loadContext() {
+  if (!openLog) return;
+  const x = openLog, all = $("d-ctx-all").checked;
+  $("d-context").innerHTML = `<tr><td class="muted">Loading…</td></tr>`;
+  const c = await apiJson(`/api/logs/${x.id}/context?ts=${encodeURIComponent(x.time)}&before=25&after=25&scope=${all?"all":"service"}`, null);
+  if (openLog !== x) return;
+  if (!c) { $("d-context").innerHTML = `<tr><td class="muted">Could not load context.</td></tr>`; return; }
+  $("d-ctx-note").textContent = `${c.before.length} before, ${c.after.length} after` + (all ? ", all services" : `, ${x.service} only`);
+  $("d-context").innerHTML = c.before.map(l => lineRow(l)).join("") + lineRow(c.log, { anchor:true }) + c.after.map(l => lineRow(l)).join("");
+  $("d-context").querySelector("tr.anchor")?.scrollIntoView({ block:"center" });
+}
+async function loadTrace() {
+  if (!openLog || !openLog.trace_id) return;
+  const x = openLog;
+  $("d-trace").innerHTML = `<tr><td class="muted" colspan="4">Loading…</td></tr>`;
+  const t = await apiJson(`/api/traces/${encodeURIComponent(x.trace_id)}`, null);
+  if (openLog !== x) return;
+  if (!t) { $("d-trace").innerHTML = `<tr><td class="muted" colspan="4">Could not load the trace.</td></tr>`; return; }
+  const start = t.first ? new Date(t.first).getTime() : 0;
+  $("d-trace-sum").innerHTML = `<b>${t.count}</b> log${t.count===1?"":"s"} across <b>${t.services.length}</b> service${t.services.length===1?"":"s"} (${t.services.map(esc).join(", ")}) over <b>${t.duration_ms} ms</b>`
+    + (t.errors ? `, <span class="fired">${t.errors} error${t.errors===1?"":"s"}</span>` : "") + (t.truncated ? ". Showing the first 1000." : ".")
+    + ` <button class="small" data-f="trace" data-k="trace" data-v="${esc(t.trace_id)}">Filter explorer by this trace</button>`;
+  $("d-trace").innerHTML = t.lines.map(l => lineRow(l, { anchor: l.id === x.id, off: "+" + (new Date(l.time).getTime() - start) })).join("");
+}
+$("drawer").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button, tr[data-id]"); if (!b) return;
+  if (b.dataset.tab) return setTab(b.dataset.tab);
+  if (b.dataset.tabjump) return setTab(b.dataset.tabjump);
+  if (b.dataset.f) return addFilter(b.dataset.f, b.dataset.k, b.dataset.v);
+  if (b.matches("tr[data-id]") && +b.dataset.id !== openLog?.id) openLogById(b.dataset.id, b.dataset.ts);
+});
+$("d-ctx-all").addEventListener("change", loadContext);
+$("d-close").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && openLog) closeDrawer(); });
+async function copyText(btn, text) {
+  const label = btn.textContent;
+  try { await navigator.clipboard.writeText(text); btn.textContent = "Copied"; }
+  catch { prompt("Copy this:", text); }
+  setTimeout(() => { btn.textContent = label; }, 1500);
+}
+$("d-copyjson").addEventListener("click", (ev) => copyText(ev.target, JSON.stringify(openLog, null, 2)));
+$("d-link").addEventListener("click", (ev) => copyText(ev.target, location.href));
+$("copy-link").addEventListener("click", (ev) => copyText(ev.target, location.href));
+
+// ---- shareable links: the whole explorer state lives in the URL hash ----
+// Only filters go in the link, never a key or token.
+let applyingHash = false;
+function saveHash() {
+  if (applyingHash) return;
+  const p = searchParams();
+  for (const k of ["q","service","level"]) if (!p.get(k)) p.delete(k);
+  if (p.get("range") === "15m") p.delete("range");
+  if (openLog) p.set("log", openLog.id + "@" + openLog.time);
+  const h = p.toString();
+  history.replaceState(null, "", h ? "#" + h : location.pathname + location.search);
+}
+function loadHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  applyingHash = true;
+  $("q").value = p.get("q") || "";
+  $("range").value = ["5m","15m","1h","24h"].includes(p.get("range")) ? p.get("range") : "15m";
+  $("level").value = p.get("level") || "";
+  const svc = p.get("service") || "";
+  if (svc && ![...$("service").options].some(o => o.value === svc)) $("service").add(new Option(svc, svc));
+  $("service").value = svc;
+  filters.trace = p.get("trace") || "";
+  filters.fields = {}; filters.exclude = {};
+  for (const kind of ["field","exclude"]) for (const item of p.getAll(kind)) {
+    const i = item.indexOf("="); if (i > 0) filters[kind === "field" ? "fields" : "exclude"][item.slice(0,i)] = item.slice(i+1);
+  }
+  applyingHash = false;
+  renderChips();
+  const log = p.get("log");
+  if (log) { const at = log.indexOf("@"); openLogById(at > 0 ? log.slice(0, at) : log, at > 0 ? log.slice(at+1) : ""); }
+}
+window.addEventListener("hashchange", () => { loadHash(); refresh(); });
 
 async function loadServices() {
   const svcs = await apiJson("/api/services", []);
@@ -291,6 +521,7 @@ function ruleFilters(r){
   if (r.query) parts.push(`"${esc(r.query)}"`);
   parts.push(r.service ? esc(r.service) : "any service");
   parts.push(r.level ? r.level : "any level");
+  for (const [k,v] of Object.entries(r.fields || {})) parts.push(`${esc(k)}=${esc(v)}`);
   return parts.join(" · ");
 }
 async function loadAlertConfig() {
@@ -323,10 +554,11 @@ async function loadEvents() {
 $("ruleform").addEventListener("submit", async (ev) => {
   ev.preventDefault(); $("r-err").textContent = "";
   const body = { name:$("r-name").value, query:$("r-query").value, service:$("r-service").value, level:$("r-level").value,
-                 threshold: parseInt($("r-threshold").value, 10), window_seconds: parseInt($("r-window").value, 10), webhook:$("r-webhook").value };
+                 threshold: parseInt($("r-threshold").value, 10), window_seconds: parseInt($("r-window").value, 10), webhook:$("r-webhook").value,
+                 fields: ruleFields };
   const r = await adminFetch("/api/alerts/rules", { method:"POST", body: JSON.stringify(body) });
   if (!r.ok) { $("r-err").textContent = errText(await r.json().catch(()=>null)); return; }
-  $("r-name").value = ""; $("r-query").value = ""; $("r-webhook").value = "";
+  $("r-name").value = ""; $("r-query").value = ""; $("r-webhook").value = ""; ruleFields = {}; showRuleFields();
   loadRules();
 });
 $("rules").addEventListener("click", async (ev) => {
@@ -342,9 +574,24 @@ $("rules").addEventListener("click", async (ev) => {
     loadRules();
   }
 });
+let ruleFields = {};
+function showRuleFields() {
+  const ks = Object.keys(ruleFields);
+  $("r-fields-note").hidden = !ks.length;
+  $("r-fields-note").innerHTML = ks.length ? "Also requires fields: " + ks.map(k => `<code>${esc(k)}=${esc(ruleFields[k])}</code>`).join(", ")
+    + ` <button type="button" class="small" id="r-fields-clear">remove</button>` : "";
+}
+$("ruleform").addEventListener("click", (ev) => { if (ev.target.id === "r-fields-clear") { ruleFields = {}; showRuleFields(); } });
 $("alert-from-search").addEventListener("click", () => {
+  $("r-err").textContent = "";
+  if (filters.trace || Object.keys(filters.exclude).length) {
+    $("r-err").textContent = "Alert rules can use the search, service, level and ＋ field filters, but not trace or − (hide) filters. Remove those chips first.";
+    $("alerts-panel").scrollIntoView({ behavior:"smooth" }); return;
+  }
+  ruleFields = { ...filters.fields }; showRuleFields();
   $("r-query").value = $("q").value; $("r-service").value = $("service").value; $("r-level").value = $("level").value;
-  if (!$("r-name").value) $("r-name").value = [$("q").value || null, $("service").value || null, $("level").value || null].filter(Boolean).join(" · ") || "All logs";
+  const fieldBits = Object.entries(ruleFields).map(([k,v]) => k+"="+v);
+  if (!$("r-name").value) $("r-name").value = [$("q").value || null, $("service").value || null, $("level").value || null, ...fieldBits].filter(Boolean).join(" · ").slice(0,80) || "All logs";
   $("alerts-panel").scrollIntoView({ behavior:"smooth" }); $("r-threshold").focus();
 });
 function syncRuleServices(svcs) {
@@ -480,8 +727,8 @@ $("signout").addEventListener("click", () => { saveToken(""); location.reload();
 function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
-["q","service","level","range"].forEach(id => $(id).addEventListener("input", refresh));
-loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys);
+["q","service","level","range"].forEach(id => $(id).addEventListener("input", () => { saveHash(); refresh(); }));
+loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys);
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);

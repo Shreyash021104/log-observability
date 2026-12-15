@@ -59,6 +59,8 @@ def alert_text(rule: dict, count: int) -> str:
         filters.append(f"service={rule['service']}")
     if rule.get("level"):
         filters.append(f"level={rule['level']}")
+    for k, v in (rule.get("fields") or {}).items():
+        filters.append(f"{k}={v}")
     where = f" ({', '.join(filters)})" if filters else ""
     return (
         f"🚨 {rule['name']}: {count} matching logs in the last "
@@ -103,7 +105,8 @@ def evaluate_rules(
         window = timedelta(seconds=rule["window_seconds"])
         try:
             count = store.count_matching(
-                now - window, query=rule["query"], service=rule["service"], level=rule["level"]
+                now - window, query=rule["query"], service=rule["service"], level=rule["level"],
+                fields=rule.get("fields") or None,
             )
         except Exception as e:  # noqa: BLE001
             print(f"alerter: rule {rule['id']} query failed: {e}", flush=True)

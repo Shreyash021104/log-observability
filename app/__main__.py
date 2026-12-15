@@ -4,7 +4,7 @@
     python -m app indexer      # stream -> Postgres    (consumer group)
     python -m app alerter      # scheduled error-rate alerts
     python -m app dashboard    # web UI + JSON APIs
-    python -m app sample NAME [rate] [error_rate]   # a fake service emitting logs
+    python -m app sample NAME [rate] [error_rate]   # a fake service: rate requests/s, 2-3 log lines each
     python -m app agent [files...]                  # tail files -> ingest API
 """
 from __future__ import annotations

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
@@ -104,21 +104,114 @@ async def stats(range: str = "15m"):
     }
 
 
+MAX_FIELD_FILTERS = 10
+MAX_FIELD_KEY = 100
+MAX_FIELD_VALUE = 500
+MAX_TRACE_ID = 200
+
+
+def parse_field_filters(items: list[str], what: str = "field") -> dict[str, str]:
+    """Turn ["status=500", "region=eu"] into {"status": "500", "region": "eu"}.
+    Values may contain "="; only the first one splits key from value."""
+    if len(items) > MAX_FIELD_FILTERS:
+        raise HTTPException(status_code=422, detail=f"at most {MAX_FIELD_FILTERS} {what} filters")
+    out: dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise HTTPException(status_code=422, detail=f"{what} filter must look like key=value, got {item[:60]!r}")
+        if len(key) > MAX_FIELD_KEY or len(value) > MAX_FIELD_VALUE:
+            raise HTTPException(status_code=422, detail=f"{what} filter too long")
+        if key in out and out[key] != value:
+            raise HTTPException(status_code=422, detail=f"two different values for field {key!r} can never both match")
+        out[key] = value
+    return out
+
+
+def _check_trace(trace: str) -> str:
+    trace = trace.strip()
+    if len(trace) > MAX_TRACE_ID:
+        raise HTTPException(status_code=422, detail="trace id too long")
+    return trace
+
+
 @app.get("/api/search", dependencies=Read)
-async def search(range: str = "15m", q: str = "", service: str = "", level: str = "", limit: int = 100):
+async def search(range: str = "15m", q: str = "", service: str = "", level: str = "", limit: int = 100,
+                 trace: str = "", field: list[str] = Query(default=[]),
+                 exclude: list[str] = Query(default=[])):
+    """Log explorer search. `field=key=value` keeps logs whose field has that
+    value, `exclude=key=value` drops them (both repeatable); `trace` keeps one
+    trace's logs."""
     assert _store is not None
     window = _window(range)
     now = datetime.now(timezone.utc)
-    return JSONResponse(
-        _store.search(
+    try:
+        rows = _store.search(
             now - timedelta(seconds=window),
             now + timedelta(minutes=1),
             query=q,
             service=service,
             level=level,
             limit=limit,
+            trace_id=_check_trace(trace),
+            fields=parse_field_filters(field),
+            exclude=parse_field_filters(exclude, "exclude"),
         )
-    )
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise _bad_query(e)
+    return JSONResponse(rows)
+
+
+def _parse_ts(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        out = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ts must be an ISO 8601 timestamp")
+    return out if out.tzinfo else out.replace(tzinfo=timezone.utc)
+
+
+def _load_log(log_id: int, ts: str) -> dict:
+    assert _store is not None
+    row = _store.get_log(log_id, _parse_ts(ts))
+    if row is None:
+        # Most likely dropped by retention since the link was made.
+        raise HTTPException(status_code=404, detail="log not found (it may have been removed by retention)")
+    return row
+
+
+@app.get("/api/logs/{log_id}", dependencies=Read)
+async def get_log(log_id: int, ts: str = ""):
+    """One log with all its fields. Pass `ts` (from the search result) so only
+    that day's partition is read."""
+    return _load_log(log_id, ts)
+
+
+@app.get("/api/logs/{log_id}/context", dependencies=Read)
+async def log_context(log_id: int, ts: str = "", before: int = 25, after: int = 25,
+                      scope: str = "service"):
+    """Lines logged just before and after one log, oldest first. scope=service
+    (default) keeps the same service; scope=all interleaves every service."""
+    assert _store is not None
+    if scope not in ("service", "all"):
+        raise HTTPException(status_code=422, detail="scope must be 'service' or 'all'")
+    anchor = _load_log(log_id, ts)
+    return _store.log_context(anchor, before=before, after=after, same_service=scope == "service")
+
+
+@app.get("/api/traces/{trace_id}", dependencies=Read)
+async def get_trace(trace_id: str, limit: int = 1000):
+    """Every log of one trace across services, oldest first, with a summary.
+    Not limited by the time range: a trace is shown whole while it is retained."""
+    assert _store is not None
+    trace_id = _check_trace(trace_id)
+    if not trace_id:
+        raise HTTPException(status_code=422, detail="trace id required")
+    return _store.trace(trace_id, limit=limit)
 
 
 @app.get("/api/services", dependencies=Read)
@@ -153,6 +246,20 @@ def _check_webhook(v: Optional[str]) -> Optional[str]:
     return v
 
 
+def _check_fields(v: Optional[dict]) -> Optional[dict]:
+    if v is None:
+        return v
+    if len(v) > MAX_FIELD_FILTERS:
+        raise ValueError(f"at most {MAX_FIELD_FILTERS} field filters")
+    out = {}
+    for k, val in v.items():
+        k = k.strip()
+        if not k or len(k) > MAX_FIELD_KEY or len(val) > MAX_FIELD_VALUE:
+            raise ValueError("field names must be 1 to 100 characters, values up to 500")
+        out[k] = val
+    return out
+
+
 def _check_level(v: Optional[str]) -> Optional[str]:
     if v is None:
         return v
@@ -171,8 +278,10 @@ class RuleIn(BaseModel):
     window_seconds: int = Field(default=300, ge=60, le=86_400)
     webhook: str = Field(default="", max_length=500)
     enabled: bool = True
+    fields: dict[str, str] = Field(default_factory=dict)
 
     _lvl = field_validator("level")(_check_level)
+    _flds = field_validator("fields")(_check_fields)
     _hook = field_validator("webhook")(_check_webhook)
 
     @field_validator("name", "query", "service")
@@ -190,8 +299,10 @@ class RulePatch(BaseModel):
     window_seconds: Optional[int] = Field(default=None, ge=60, le=86_400)
     webhook: Optional[str] = Field(default=None, max_length=500)
     enabled: Optional[bool] = None
+    fields: Optional[dict[str, str]] = None
 
     _lvl = field_validator("level")(_check_level)
+    _flds = field_validator("fields")(_check_fields)
     _hook = field_validator("webhook")(_check_webhook)
 
 
@@ -211,6 +322,7 @@ def _with_current_count(rule: dict, now: datetime) -> dict:
     out["current_count"] = _store.count_matching(
         now - timedelta(seconds=rule["window_seconds"]),
         query=rule["query"], service=rule["service"], level=rule["level"],
+        fields=rule.get("fields") or None,
     )
     return out
 

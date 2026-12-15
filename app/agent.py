@@ -17,6 +17,9 @@ makes):
   still writing is never shipped half-done.
 * If a file is rotated (new inode) or truncated, the agent starts it from the
   beginning.
+* An auth failure (401/403: missing, wrong or revoked API key) is a config
+  problem, not a bad batch, so the agent holds the lines and keeps retrying
+  until a valid key is set, instead of skipping them.
 """
 from __future__ import annotations
 
@@ -168,6 +171,11 @@ class Shipper:
                   f"holding {len(self.buf)} lines, retrying", flush=True)
             self._fail()
             return False
+        if status in (401, 403):
+            print(f"agent: ingest refused the API key ({status}); holding {len(self.buf)} lines. "
+                  "Set LOGSCOPE_API_KEY to an active ingest key.", flush=True)
+            self._fail()
+            return False
         if status >= 500 or status == 429:
             print(f"agent: ingest returned {status}; holding {len(self.buf)} lines, retrying", flush=True)
             self._fail()
@@ -193,10 +201,18 @@ class Shipper:
             self.sleep(min(0.2, max(0.0, end - time.time())))
 
 
+def request_headers(api_key: str = "") -> dict:
+    headers = {"Content-Type": "application/x-ndjson"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
 def run(files: list[str], ingest_url: str, batch_size: int = 100, flush_every: float = 1.0,
-        state_file: Optional[str] = None) -> None:
+        state_file: Optional[str] = None, api_key: Optional[str] = None) -> None:
     from .config import cfg
 
+    headers = request_headers(cfg.api_key if api_key is None else api_key)
     offsets = OffsetStore(state_file or cfg.agent_state_file)
     q: Queue = Queue(maxsize=5000)
     stop = threading.Event()
@@ -209,12 +225,12 @@ def run(files: list[str], ingest_url: str, batch_size: int = 100, flush_every: f
     signal.signal(signal.SIGINT, handle)
     signal.signal(signal.SIGTERM, handle)
 
-    print(f"agent tailing {files} -> {ingest_url} (offsets in {offsets.path})", flush=True)
+    print(f"agent tailing {files} -> {ingest_url} (offsets in {offsets.path}, "
+          f"api key {'set' if 'Authorization' in headers else 'not set'})", flush=True)
     client = httpx.Client(timeout=5)
 
     def post(body: bytes) -> int:
-        return client.post(ingest_url, content=body,
-                           headers={"Content-Type": "application/x-ndjson"}).status_code
+        return client.post(ingest_url, content=body, headers=headers).status_code
 
     shipper = Shipper(post, offsets, batch_size=batch_size)
     last_flush = time.time()

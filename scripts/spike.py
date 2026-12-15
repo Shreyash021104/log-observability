@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from app.agent import request_headers  # noqa: E402
 from app.config import cfg  # noqa: E402
 from app.model import LogLine  # noqa: E402
 
@@ -34,7 +35,7 @@ def main() -> None:
     resp = httpx.post(
         cfg.ingest_url,
         content="\n".join(lines).encode(),
-        headers={"Content-Type": "application/x-ndjson"},
+        headers=request_headers(cfg.api_key),  # LOGSCOPE_API_KEY, if ingest is locked
         timeout=10,
     )
     print(f"sent {count} error logs -> {cfg.ingest_url} ({resp.status_code})")

@@ -3,7 +3,6 @@ readout, and a full-text log explorer. The HTML is a single embedded page; these
 JSON endpoints back it."""
 from __future__ import annotations
 
-import hmac
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,9 +10,11 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from . import keys as apikeys
 from .bus import Bus
 from .config import cfg
 from .db import Store
@@ -24,20 +25,51 @@ CHART_JS = Path(__file__).parent / "static" / "chart.umd.min.js"
 
 _store: Store | None = None
 _bus: Bus | None = None
+_keys: apikeys.KeyCache | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _store, _bus
+    global _store, _bus, _keys
     _store = Store(cfg.database_url)
     _store.migrate()
     _bus = Bus(cfg.redis_url, cfg.stream_key, cfg.consumer_group)
+    _keys = apikeys.KeyCache(_store.active_key_hashes, ttl_seconds=cfg.key_cache_seconds,
+                             on_used=_store.touch_keys)
     yield
     _store.close()
     _bus.close()
 
 
 app = FastAPI(title="logpipe-dashboard", lifespan=lifespan)
+
+# Read once at import; tests override it directly.
+ADMIN_TOKEN = cfg.admin_token
+
+
+async def require_read(authorization: str = Header(default=""),
+                       x_api_key: str = Header(default="")) -> None:
+    """Guard for every endpoint that returns log data. Open while no read keys
+    exist (the local default); once one exists, a read key or the admin token
+    is needed."""
+    assert _keys is not None
+    await run_in_threadpool(_keys.refresh)
+    if not _keys.ready:
+        raise HTTPException(status_code=503, detail="api key list unavailable; retry")
+    key = apikeys.extract(authorization, x_api_key)
+    if apikeys.matches_admin(key, ADMIN_TOKEN):
+        return
+    if not _keys.has_keys("read"):
+        return
+    if not key:
+        raise HTTPException(status_code=401, detail="read API key required",
+                            headers={"WWW-Authenticate": "Bearer"})
+    if not _keys.check("read", key):
+        raise HTTPException(status_code=401, detail="invalid or revoked read API key",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+
+Read = [Depends(require_read)]
 
 _RANGES = {"5m": 300, "15m": 900, "1h": 3600, "24h": 86400}
 
@@ -57,7 +89,7 @@ async def chart_js():
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
-@app.get("/api/stats")
+@app.get("/api/stats", dependencies=Read)
 async def stats(range: str = "15m"):
     assert _store is not None and _bus is not None
     window = _window(range)
@@ -72,7 +104,7 @@ async def stats(range: str = "15m"):
     }
 
 
-@app.get("/api/search")
+@app.get("/api/search", dependencies=Read)
 async def search(range: str = "15m", q: str = "", service: str = "", level: str = "", limit: int = 100):
     assert _store is not None
     window = _window(range)
@@ -89,16 +121,13 @@ async def search(range: str = "15m", q: str = "", service: str = "", level: str 
     )
 
 
-@app.get("/api/services")
+@app.get("/api/services", dependencies=Read)
 async def services():
     assert _store is not None
     return JSONResponse(_store.services())
 
 
 # ---- alert rules -------------------------------------------------------
-
-# Read once at import; tests override it directly.
-ADMIN_TOKEN = cfg.admin_token
 
 
 def require_admin(authorization: str = Header(default="")) -> None:
@@ -108,7 +137,7 @@ def require_admin(authorization: str = Header(default="")) -> None:
     if not ADMIN_TOKEN:
         return
     scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), ADMIN_TOKEN):
+    if scheme.lower() != "bearer" or not apikeys.matches_admin(token.strip(), ADMIN_TOKEN):
         raise HTTPException(status_code=401, detail="admin token required")
 
 
@@ -190,7 +219,7 @@ def _bad_query(e: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=f"search query could not be run: {str(e).splitlines()[0]}")
 
 
-@app.get("/api/alerts/rules")
+@app.get("/api/alerts/rules", dependencies=Read)
 async def list_rules():
     assert _store is not None
     now = datetime.now(timezone.utc)
@@ -238,7 +267,7 @@ async def delete_rule(rule_id: int):
         raise HTTPException(status_code=404, detail="rule not found")
 
 
-@app.get("/api/alerts/events")
+@app.get("/api/alerts/events", dependencies=Read)
 async def alert_events(limit: int = 50, rule_id: Optional[int] = None):
     assert _store is not None
     return _store.alert_events(limit=limit, rule_id=rule_id)
@@ -284,7 +313,7 @@ def _storage_view() -> dict:
     return out
 
 
-@app.get("/api/storage")
+@app.get("/api/storage", dependencies=Read)
 async def storage():
     """Disk used by logs, rows per day, oldest log, and the retention policy."""
     return _storage_view()
@@ -309,3 +338,83 @@ async def cleanup_now():
     days, _ = _store.retention(cfg.retention_days)
     result = _store.maintain(days)
     return {"result": result, "storage": _storage_view()}
+
+
+# ---- API keys ------------------------------------------------------------
+
+def require_key_admin(authorization: str = Header(default="")) -> None:
+    """Managing keys always needs the admin token. Without one configured,
+    anyone who can reach the dashboard could mint or revoke keys, which would
+    make the keys pointless, so key management is refused until it is set."""
+    if not ADMIN_TOKEN:
+        raise HTTPException(
+            status_code=403,
+            detail="set LOGSCOPE_ADMIN_TOKEN and restart to manage API keys",
+        )
+    require_admin(authorization)
+
+
+class KeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    scope: str
+
+    @field_validator("name")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name cannot be empty")
+        return v
+
+    @field_validator("scope")
+    @classmethod
+    def _scope(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in apikeys.SCOPES:
+            raise ValueError(f"scope must be one of {', '.join(apikeys.SCOPES)}")
+        return v
+
+
+def _auth_view() -> dict:
+    assert _keys is not None
+    _keys.refresh(force=True)
+    return {
+        "adminTokenSet": bool(ADMIN_TOKEN),
+        "ingestLocked": cfg.require_ingest_key or _keys.has_keys("ingest"),
+        "requireIngestKey": cfg.require_ingest_key,
+        "readLocked": _keys.has_keys("read"),
+    }
+
+
+@app.get("/api/auth")
+async def auth_status():
+    """Public: what the UI needs to know to ask for the right credential."""
+    return await run_in_threadpool(_auth_view)
+
+
+@app.get("/api/keys", dependencies=[Depends(require_key_admin)])
+async def list_keys():
+    assert _store is not None
+    return {"keys": _store.list_keys(), **(await run_in_threadpool(_auth_view))}
+
+
+@app.post("/api/keys", status_code=201, dependencies=[Depends(require_key_admin)])
+async def create_key(body: KeyIn):
+    """Create a key. The response is the only time the full key is shown."""
+    assert _store is not None
+    key = apikeys.generate()
+    row = _store.create_key(body.name, body.scope, apikeys.display_prefix(key), apikeys.hash_key(key))
+    await run_in_threadpool(_auth_view)  # refresh this process's cache now
+    return {**row, "key": key}
+
+
+@app.delete("/api/keys/{key_id}", dependencies=[Depends(require_key_admin)])
+async def revoke_key(key_id: int):
+    """Revoke a key. This dashboard stops accepting it at once; the ingest API
+    within KEY_CACHE_SECONDS (default 5)."""
+    assert _store is not None
+    row = _store.revoke_key(key_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="key not found")
+    await run_in_threadpool(_auth_view)
+    return row

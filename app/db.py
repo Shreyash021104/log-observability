@@ -88,7 +88,35 @@ CREATE TABLE IF NOT EXISTS alert_events (
   fired_at       timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS alert_events_fired_idx ON alert_events (fired_at DESC);
+
+-- API keys. Only a SHA-256 hash of each key is stored; the key itself is shown
+-- once at creation. Revoking keeps the row so the UI can show history.
+CREATE TABLE IF NOT EXISTS api_keys (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name          text NOT NULL,
+  scope         text NOT NULL CHECK (scope IN ('ingest', 'read')),
+  prefix        text NOT NULL,
+  key_hash      text NOT NULL UNIQUE,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  last_used_at  timestamptz,
+  revoked_at    timestamptz
+);
 """
+
+KEY_COLUMNS = "id, name, scope, prefix, created_at, last_used_at, revoked_at"
+
+
+def _key_row(r) -> dict:
+    return {
+        "id": r[0],
+        "name": r[1],
+        "scope": r[2],
+        "prefix": r[3],
+        "created_at": r[4].isoformat(),
+        "last_used_at": r[5].isoformat() if r[5] else None,
+        "revoked_at": r[6].isoformat() if r[6] else None,
+        "active": r[6] is None,
+    }
 
 RULE_COLUMNS = (
     "id, name, query, service, level, threshold, window_seconds, webhook, "
@@ -400,6 +428,52 @@ class Store:
             args.append(level)
         with self.pool.connection() as conn:
             return conn.execute(" ".join(sql), args).fetchone()[0]
+
+    # ---- API keys ------------------------------------------------------
+
+    def create_key(self, name: str, scope: str, prefix: str, key_hash: str) -> dict:
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"INSERT INTO api_keys (name, scope, prefix, key_hash) VALUES (%s, %s, %s, %s) "
+                f"RETURNING {KEY_COLUMNS}",
+                (name, scope, prefix, key_hash),
+            ).fetchone()
+        return _key_row(r)
+
+    def list_keys(self) -> list[dict]:
+        with self.pool.connection() as conn:
+            cur = conn.execute(
+                f"SELECT {KEY_COLUMNS} FROM api_keys ORDER BY revoked_at IS NOT NULL, id DESC"
+            )
+            return [_key_row(r) for r in cur.fetchall()]
+
+    def revoke_key(self, key_id: int) -> Optional[dict]:
+        """Revoke a key (idempotent). Returns None if there is no such key."""
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = %s "
+                f"RETURNING {KEY_COLUMNS}",
+                (key_id,),
+            ).fetchone()
+        return _key_row(r) if r else None
+
+    def active_key_hashes(self) -> dict:
+        """{scope: {key_hash: id}} for every active key; what KeyCache loads."""
+        out: dict = {s: {} for s in ("ingest", "read")}
+        with self.pool.connection() as conn:
+            for kid, scope, h in conn.execute(
+                "SELECT id, scope, key_hash FROM api_keys WHERE revoked_at IS NULL"
+            ).fetchall():
+                out.setdefault(scope, {})[h] = kid
+        return out
+
+    def touch_keys(self, ids: set) -> None:
+        if not ids:
+            return
+        with self.pool.connection() as conn:
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = now() WHERE id = ANY(%s)", (list(ids),)
+            )
 
     # ---- alert rules ---------------------------------------------------
 

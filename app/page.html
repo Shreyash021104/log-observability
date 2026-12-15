@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LogScope — Observability Dashboard</title>
+<title>LogScope: logs and alerts</title>
 <!-- Chart.js 4.4.1 (MIT) is vendored and served locally so the dashboard works offline / air-gapped. -->
 <script src="/static/chart.umd.min.js"></script>
 <style>
@@ -54,12 +54,19 @@
   .storage-cards .card .v { font-size:20px; }
   .bar { display:inline-block; height:8px; background:var(--info); border-radius:3px; vertical-align:middle; min-width:2px; }
   .ok { color:var(--accent); }
+  .pill { display:inline-block; font-size:11px; font-weight:600; padding:2px 8px; border-radius:10px; }
+  .pill.open { color:var(--warn); background:rgba(245,166,35,.12); } .pill.locked { color:var(--accent); background:rgba(110,231,183,.12); }
+  .newkey { border:1px solid var(--accent); border-radius:10px; padding:12px; margin:8px 0 14px; }
+  .newkey code { font-family:ui-monospace,monospace; font-size:13px; word-break:break-all; color:var(--accent); }
+  .newkey pre { background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; font-size:12px; margin:10px 0 0; white-space:pre-wrap; }
+  #authbar { font-size:12px; color:var(--muted); margin-left:auto; display:flex; gap:8px; align-items:center; }
   @media (max-width:820px){ .storage-cards{grid-template-columns:repeat(2,1fr);} .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
     .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
 </head>
 <body>
-<header><span class="dot"></span><h1>LogScope</h1><span style="color:var(--muted)">self-hosted observability pipeline</span></header>
+<header><span class="dot"></span><h1>LogScope</h1><span style="color:var(--muted)">self-hosted observability pipeline</span>
+  <span id="authbar"><span id="auth-ingest"></span><span id="auth-read"></span><button class="small" id="signout" hidden title="Forget the key saved in this browser">Forget key</button></span></header>
 <div class="wrap">
   <div class="cards">
     <div class="card"><div class="k">Logs (window)</div><div class="v" id="c-total">–</div></div>
@@ -129,6 +136,30 @@
     </div>
   </div>
 
+  <div class="panel" id="keys-panel">
+    <h2>API keys</h2>
+    <div class="hint" id="k-status"></div>
+    <form id="keyform" class="controls" autocomplete="off">
+      <input type="text" id="k-name" placeholder="Key name (e.g. checkout agent, CI script)" maxlength="80" required />
+      <select id="k-scope">
+        <option value="ingest">ingest: can only send logs</option>
+        <option value="read">read: can only search and view</option>
+      </select>
+      <button type="submit" class="primary" id="k-create">Create key</button>
+      <button type="button" id="k-unlock" hidden>Enter admin token</button>
+    </form>
+    <div class="formerr" id="k-err"></div>
+    <div class="newkey" id="k-new" hidden>
+      <div><b>Copy this key now.</b> Only its hash is stored, so it cannot be shown again.</div>
+      <div style="margin-top:6px"><code id="k-value"></code> <button class="small" id="k-copy" type="button">Copy</button></div>
+      <pre id="k-howto"></pre>
+    </div>
+    <div class="tablewrap" style="max-height:300px">
+      <table><thead><tr><th>Name</th><th>Scope</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody id="k-rows"></tbody></table>
+    </div>
+  </div>
+
   <div class="panel" id="storage-panel">
     <h2>Storage and retention</h2>
     <div class="storage-cards">
@@ -174,8 +205,36 @@ function mkChart(ctx, color) {
   });
 }
 
+// ---- credentials ----
+// One credential is saved in this browser: a read API key or the admin token
+// (the admin token can also read). Every request sends it.
+const CRED = "logscope.adminToken";
+function token(){ try { return localStorage.getItem(CRED) || ""; } catch { return ""; } }
+function saveToken(t){ try { t ? localStorage.setItem(CRED, t) : localStorage.removeItem(CRED); } catch {} $("signout").hidden = !t; }
+function authHeaders(){ return token() ? { Authorization: "Bearer " + token() } : {}; }
+let askingRead = null;
+// GET with the saved key. If reads are locked and we have no valid key, ask
+// once (parallel requests share the same prompt) and retry.
+async function api(url) {
+  let r = await fetch(url, { headers: authHeaders() });
+  if (r.status === 401) {
+    if (!askingRead) askingRead = Promise.resolve().then(() => {
+      const t = prompt("This LogScope requires a read API key (or the admin token) to view logs:");
+      if (t) saveToken(t.trim());
+      return !!t;
+    }).finally(() => setTimeout(() => { askingRead = null; }, 2000));
+    if (await askingRead) r = await fetch(url, { headers: authHeaders() });
+  }
+  return r;
+}
+async function apiJson(url, fallback) {
+  const r = await api(url);
+  if (!r.ok) return fallback;
+  return r.json();
+}
+
 async function loadStats() {
-  const r = await fetch(`/api/stats?range=${$("range").value}`); const s = await r.json();
+  const s = await apiJson(`/api/stats?range=${$("range").value}`, {});
   const buckets = s.buckets || [];
   const labels = buckets.map(b => new Date(b.time).toLocaleTimeString());
   const total = buckets.reduce((a,b)=>a+b.total,0);
@@ -192,7 +251,7 @@ function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<"
 
 async function loadLogs() {
   const p = new URLSearchParams({ range:$("range").value, q:$("q").value, service:$("service").value, level:$("level").value, limit:"150" });
-  const r = await fetch("/api/search?"+p); const rows = await r.json();
+  const rows = await apiJson("/api/search?"+p, []);
   $("rows").innerHTML = rows.map(x => `<tr>
     <td class="ts">${new Date(x.time).toLocaleTimeString()}</td>
     <td class="svc">${esc(x.service)}</td>
@@ -202,7 +261,7 @@ async function loadLogs() {
 }
 
 async function loadServices() {
-  const r = await fetch("/api/services"); const svcs = await r.json();
+  const svcs = await apiJson("/api/services", []);
   const sel = $("service"); const cur = sel.value;
   sel.innerHTML = `<option value="">all services</option>` + svcs.map(s=>`<option ${s===cur?"selected":""}>${esc(s)}</option>`).join("");
   syncRuleServices(svcs);
@@ -210,13 +269,11 @@ async function loadServices() {
 
 // ---- alert rules ----
 let authRequired = false;
-function token(){ try { return localStorage.getItem("logscope.adminToken") || ""; } catch { return ""; } }
-function saveToken(t){ try { localStorage.setItem("logscope.adminToken", t); } catch {} }
 async function adminFetch(url, opts = {}) {
-  const send = () => fetch(url, { ...opts, headers: { "Content-Type":"application/json", ...(token() ? { Authorization: "Bearer "+token() } : {}) } });
+  const send = () => fetch(url, { ...opts, headers: { "Content-Type":"application/json", ...authHeaders() } });
   let r = await send();
   if (r.status === 401) {
-    const t = prompt("This dashboard requires an admin token to change alert rules or retention (LOGSCOPE_ADMIN_TOKEN):");
+    const t = prompt("This needs the admin token (LOGSCOPE_ADMIN_TOKEN):");
     if (!t) return r;
     saveToken(t.trim()); r = await send();
   }
@@ -242,7 +299,7 @@ async function loadAlertConfig() {
   $("builtin-hint").textContent = `Built-in rule (from env): ${c.builtin.threshold}+ errors in ${winLabel(c.builtin.window_seconds)} → ${c.builtin.webhook_set ? "webhook" : "alerter stdout"}. Add your own rules for any search, service or level.` + (authRequired ? " Changes require the admin token." : "");
 }
 async function loadRules() {
-  const r = await fetch("/api/alerts/rules"); const rules = await r.json();
+  const rules = await apiJson("/api/alerts/rules", []);
   $("rules").innerHTML = rules.map(x => {
     const pct = Math.min(100, Math.round(x.current_count / x.threshold * 100));
     const hot = x.current_count >= x.threshold;
@@ -256,7 +313,7 @@ async function loadRules() {
   }).join("") || `<tr><td colspan="5" class="muted" style="padding:16px;text-align:center">No custom rules yet. Search for something in the log explorer and press “Alert on this search”.</td></tr>`;
 }
 async function loadEvents() {
-  const r = await fetch("/api/alerts/events?limit=30"); const ev = await r.json();
+  const ev = await apiJson("/api/alerts/events?limit=30", []);
   $("events").innerHTML = ev.map(e => `<tr>
     <td class="ts">${new Date(e.fired_at).toLocaleString()}</td>
     <td class="fired">${esc(e.rule_name)}</td>
@@ -299,7 +356,7 @@ function syncRuleServices(svcs) {
 function fmtBytes(b){ const u=["B","KB","MB","GB","TB"]; let i=0; while(b>=1024 && i<u.length-1){ b/=1024; i++; } return (i?b.toFixed(1):b)+" "+u[i]; }
 function daysLabel(d){ return d === 0 ? "forever" : d === 1 ? "1 day" : d+" days"; }
 async function loadStorage() {
-  const r = await fetch("/api/storage"); if (!r.ok) return; const s = await r.json();
+  const r = await api("/api/storage"); if (!r.ok) return; const s = await r.json();
   $("s-bytes").textContent = fmtBytes(s.total_bytes);
   $("s-rows").textContent = (s.rows_approximate ? "~" : "") + s.total_rows.toLocaleString();
   $("s-oldest").textContent = s.oldest_log ? new Date(s.oldest_log).toLocaleDateString() : "none";
@@ -337,15 +394,99 @@ $("s-save").addEventListener("click", () => {
 $("s-env").addEventListener("click", () => storageAction("/api/storage/retention", { method:"PUT", body: JSON.stringify({ days: null }) }));
 $("s-clean").addEventListener("click", () => storageAction("/api/storage/cleanup", { method:"POST" }));
 
+// ---- API keys ----
+let authState = {};
+function pill(locked, what) {
+  return locked ? `<span class="pill locked" title="${what} needs an API key">${what}: key required</span>`
+                : `<span class="pill open" title="Anyone who can reach this port can ${what === "ingest" ? "send logs" : "read logs"}">${what}: open</span>`;
+}
+async function loadAuth() {
+  const r = await fetch("/api/auth"); if (!r.ok) return; authState = await r.json();
+  $("auth-ingest").innerHTML = pill(authState.ingestLocked, "ingest");
+  $("auth-read").innerHTML = pill(authState.readLocked, "read");
+  $("signout").hidden = !token();
+  $("k-status").textContent = !authState.adminTokenSet
+    ? "Set LOGSCOPE_ADMIN_TOKEN and restart to create API keys. Until then ingest and reads stay open, which is fine while ports listen on 127.0.0.1 only."
+    : "Ingest is " + (authState.ingestLocked ? "locked: every batch needs an ingest key." : "open: creating the first ingest key locks it.")
+      + " Reads are " + (authState.readLocked ? "locked: viewing logs needs a read key or the admin token." : "open: creating the first read key locks them.")
+      + " Revoking a key takes effect within a few seconds.";
+  $("k-create").disabled = !authState.adminTokenSet;
+  $("k-name").disabled = !authState.adminTokenSet;
+}
+function ago(iso) {
+  if (!iso) return '<span class="muted">never</span>';
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  return s < 60 ? "just now" : s < 3600 ? Math.round(s/60)+"m ago" : s < 86400 ? Math.round(s/3600)+"h ago" : new Date(iso).toLocaleDateString();
+}
+async function loadKeys() {
+  if (!authState.adminTokenSet) { $("k-rows").innerHTML = ""; $("k-unlock").hidden = true; return; }
+  const r = await fetch("/api/keys", { headers: authHeaders() });
+  $("k-unlock").hidden = r.status !== 401;
+  if (!r.ok) {
+    $("k-rows").innerHTML = `<tr><td colspan="6" class="muted" style="padding:16px;text-align:center">Enter the admin token to see and manage keys.</td></tr>`;
+    return;
+  }
+  const body = await r.json();
+  $("k-rows").innerHTML = body.keys.map(k => `<tr${k.active ? "" : ' class="muted"'}>
+    <td><b>${esc(k.name)}</b></td>
+    <td>${esc(k.scope)}</td>
+    <td class="tid">${esc(k.prefix)}…</td>
+    <td class="ts">${new Date(k.created_at).toLocaleString()}</td>
+    <td class="ts">${ago(k.last_used_at)}</td>
+    <td>${k.active ? `<button class="small" data-revoke="${k.id}" data-name="${esc(k.name)}">Revoke</button>` : "revoked " + new Date(k.revoked_at).toLocaleDateString()}</td></tr>`).join("")
+    || `<tr><td colspan="6" class="muted" style="padding:16px;text-align:center">No keys yet. Ingest and reads are open.</td></tr>`;
+}
+function howTo(scope, key) {
+  const host = location.hostname || "localhost";
+  if (scope === "ingest") return `# Agent (any machine that can reach the ingest API):
+LOGSCOPE_API_KEY=${key} INGEST_URL=http://${host}:8081/ingest python -m app agent /var/log/myapp.log
+
+# Or straight from curl:
+curl -X POST http://${host}:8081/ingest -H "Authorization: Bearer ${key}" \\
+  -d '{"service":"checkout","level":"error","message":"payment declined"}'`;
+  return `curl "http://${location.host}/api/search?q=timeout&range=1h" -H "Authorization: Bearer ${key}"`;
+}
+$("keyform").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); $("k-err").textContent = "";
+  const scope = $("k-scope").value;
+  const first = scope === "ingest" ? !authState.ingestLocked : !authState.readLocked;
+  if (first && !confirm(scope === "ingest"
+      ? "This is the first ingest key. After it is created, the ingest API rejects any batch without a valid key, including agents that are running now without one. Continue?"
+      : "This is the first read key. After it is created, viewing logs needs a read key or the admin token. Continue?")) return;
+  const r = await adminFetch("/api/keys", { method:"POST", body: JSON.stringify({ name:$("k-name").value, scope }) });
+  const body = await r.json().catch(()=>null);
+  if (!r.ok) { $("k-err").textContent = errText(body); return; }
+  $("k-name").value = "";
+  $("k-value").textContent = body.key; $("k-howto").textContent = howTo(body.scope, body.key); $("k-new").hidden = false;
+  loadAuth().then(loadKeys);
+});
+$("k-copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("k-value").textContent); $("k-copy").textContent = "Copied"; }
+  catch { $("k-copy").textContent = "Select and copy it"; }
+  setTimeout(() => { $("k-copy").textContent = "Copy"; }, 2000);
+});
+$("k-unlock").addEventListener("click", () => {
+  const t = prompt("Admin token (LOGSCOPE_ADMIN_TOKEN):"); if (t) { saveToken(t.trim()); loadKeys(); }
+});
+$("k-rows").addEventListener("click", async (ev) => {
+  const id = ev.target.dataset.revoke; if (!id) return;
+  if (!confirm(`Revoke key “${ev.target.dataset.name}”? Anything still using it is rejected within a few seconds. This cannot be undone.`)) return;
+  const r = await adminFetch(`/api/keys/${id}`, { method:"DELETE" });
+  if (!r.ok) $("k-err").textContent = errText(await r.json().catch(()=>null));
+  loadAuth().then(loadKeys);
+});
+$("signout").addEventListener("click", () => { saveToken(""); location.reload(); });
+
 function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
 ["q","service","level","range"].forEach(id => $(id).addEventListener("input", refresh));
-loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage();
+loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys);
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);
 setInterval(loadStorage, 30000);
+setInterval(() => loadAuth().then(loadKeys), 15000);
 </script>
 </body>
 </html>

@@ -1,28 +1,66 @@
 """Front door: an HTTP endpoint that accepts batches of structured logs and
 pushes them onto the Redis Stream buffer. It does no parsing beyond JSON
-decoding and never touches Postgres, so it stays fast and absorbs spikes — the
-buffer, not the database, takes the burst."""
+decoding and never writes to Postgres, so it stays fast and absorbs spikes; the
+buffer, not the database, takes the burst.
+
+API keys: the list of active ingest keys is read from Postgres into memory and
+refreshed every few seconds (KeyCache), so checking a key costs no database
+round trip on the hot path."""
 from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Header, Request, Response
+from fastapi.concurrency import run_in_threadpool
 
 from .bus import Bus
 from .config import cfg
+from .db import Store
+from .keys import KeyCache, extract
 from .model import LogLine
 
 _bus: Bus | None = None
+_store: Store | None = None
+_keys: KeyCache | None = None
+# Read once at import; tests override it directly.
+REQUIRE_KEY = cfg.require_ingest_key
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _bus
+    global _bus, _store, _keys
     _bus = Bus(cfg.redis_url, cfg.stream_key, cfg.consumer_group)
     _bus.ensure_group()
+    _store = Store(cfg.database_url)
+    _keys = KeyCache(_store.active_key_hashes, ttl_seconds=cfg.key_cache_seconds,
+                     on_used=_store.touch_keys)
     yield
     _bus.close()
+    _store.close()
+
+
+def _deny(status: int, msg: str) -> Response:
+    return Response(json.dumps({"detail": msg}), status_code=status, media_type="application/json",
+                    headers={"WWW-Authenticate": "Bearer"} if status == 401 else None)
+
+
+async def _auth_error(authorization: str, x_api_key: str) -> Response | None:
+    """None if the request may ingest, else the error response to send."""
+    assert _keys is not None
+    await run_in_threadpool(_keys.refresh)
+    if not _keys.ready:
+        # We cannot tell whether keys are required. Fail closed with 503: the
+        # agent keeps the batch and retries, so nothing is lost.
+        return _deny(503, "api key list unavailable (is Postgres up?); retry")
+    if not (REQUIRE_KEY or _keys.has_keys("ingest")):
+        return None  # no ingest keys yet: open, as before
+    key = extract(authorization, x_api_key)
+    if not key:
+        return _deny(401, "ingest API key required (Authorization: Bearer <key> or X-API-Key)")
+    if not _keys.check("ingest", key):
+        return _deny(401, "invalid or revoked ingest API key")
+    return None
 
 
 app = FastAPI(title="logpipe-ingest", lifespan=lifespan)
@@ -74,7 +112,11 @@ MAX_REPORTED_ERRORS = 20
 
 
 @app.post("/ingest")
-async def ingest(request: Request):
+async def ingest(request: Request, authorization: str = Header(default=""),
+                 x_api_key: str = Header(default="")):
+    denied = await _auth_error(authorization, x_api_key)
+    if denied is not None:
+        return denied
     body = await request.body()
     try:
         lines, errors = _parse(body)

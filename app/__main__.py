@@ -4,8 +4,10 @@
     python -m app indexer      # stream -> Postgres    (consumer group)
     python -m app alerter      # scheduled error-rate alerts
     python -m app dashboard    # web UI + JSON APIs
-    python -m app sample NAME [rate] [error_rate]   # a fake service: rate requests/s, 2-3 log lines each
-    python -m app agent [files...]                  # tail files -> ingest API
+    python -m app sample NAME [rate] [error_rate] [json|nginx|python]   # a fake service
+    python -m app agent [--format F] [--service NAME] [--no-multiline] [files...]
+                               # tail files -> ingest API. F: auto (default), json,
+                               # docker, logfmt, nginx, syslog, text
 """
 from __future__ import annotations
 
@@ -37,11 +39,20 @@ def main() -> None:
         name = sys.argv[2] if len(sys.argv) > 2 else "api"
         rate = float(sys.argv[3]) if len(sys.argv) > 3 else 5.0
         err = float(sys.argv[4]) if len(sys.argv) > 4 else 0.03
-        run(name, f"logs/{name}.log", rate_per_sec=rate, error_rate=err)
+        fmt = sys.argv[5] if len(sys.argv) > 5 else "json"
+        if fmt not in ("json", "nginx", "python"):
+            print("sample format must be json, nginx or python")
+            sys.exit(2)
+        run(name, f"logs/{name}.log", rate_per_sec=rate, error_rate=err, fmt=fmt)
     elif cmd == "agent":
-        from .agent import run
-        files = sys.argv[2:] or ["logs/api.log", "logs/worker.log", "logs/auth.log"]
-        run(files, cfg.ingest_url)
+        from .agent import parse_args, run
+        try:
+            opts = parse_args(sys.argv[2:])
+        except ValueError as e:
+            print(f"agent: {e}")
+            sys.exit(2)
+        run(opts["files"], cfg.ingest_url, fmt=opts["fmt"], service=opts["service"],
+            multiline=opts["multiline"])
     else:
         print(f"unknown command: {cmd}")
         print(__doc__)

@@ -1,7 +1,7 @@
 # One-command quick start:  docker compose up --build
 # Then open http://localhost:8080 . No API keys, nothing leaves your machine.
 #
-# The "demo" service runs three fake services plus the shipping agent so the
+# The "demo" service runs five fake services (JSON, nginx access log, Python text with tracebacks) plus the shipping agent so the
 # dashboard has data right away. Run without it:  docker compose up --build --scale demo=0
 #
 # Ports are published on 127.0.0.1 only. To expose LogScope, start it with

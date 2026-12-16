@@ -19,6 +19,7 @@ from .bus import Bus
 from .config import cfg
 from .db import Store
 from .model import LEVELS
+from .parsers import FORMATS, parse_record_with_format, split_records
 
 PAGE = (Path(__file__).parent / "page.html").read_text()
 CHART_JS = Path(__file__).parent / "static" / "chart.umd.min.js"
@@ -218,6 +219,55 @@ async def get_trace(trace_id: str, limit: int = 1000):
 async def services():
     assert _store is not None
     return JSONResponse(_store.services())
+
+
+# ---- log sources: preview how lines will be parsed ---------------------
+
+PREVIEW_MAX_BYTES = 64 * 1024
+PREVIEW_MAX_RECORDS = 200
+
+
+class PreviewIn(BaseModel):
+    text: str = Field(max_length=PREVIEW_MAX_BYTES)
+    format: str = "auto"
+    service: str = Field(default="my-app", max_length=200)
+    multiline: bool = True
+
+    @field_validator("format")
+    @classmethod
+    def _fmt(cls, v: str) -> str:
+        if v not in FORMATS:
+            raise ValueError(f"format must be one of {', '.join(FORMATS)}")
+        return v
+
+
+def _preview(body: PreviewIn) -> dict:
+    service = body.service.strip() or "my-app"
+    lines = body.text.split("\n")
+    recs = split_records(lines, body.multiline)
+    out = []
+    for text in recs[:PREVIEW_MAX_RECORDS]:
+        line, used = parse_record_with_format(text, body.format, service)
+        d = line.model_dump(mode="json")
+        d["format"] = used
+        d["lines"] = text.count("\n") + 1
+        out.append(d)
+    counts: dict[str, int] = {}
+    for r in out:
+        counts[r["format"]] = counts.get(r["format"], 0) + 1
+    return {"lines_in": sum(1 for l in lines if l.strip()), "records": out,
+            "total_records": len(recs), "formats": counts}
+
+
+@app.post("/api/sources/preview", dependencies=Read)
+async def preview_source(body: PreviewIn):
+    """Show how pasted log lines will be parsed (nothing is stored)."""
+    return await run_in_threadpool(_preview, body)
+
+
+@app.get("/api/sources/formats")
+async def source_formats():
+    return {"formats": list(FORMATS)}
 
 
 # ---- alert rules -------------------------------------------------------

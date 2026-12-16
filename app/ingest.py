@@ -19,6 +19,7 @@ from .config import cfg
 from .db import Store
 from .keys import KeyCache, extract
 from .model import LogLine
+from .parsers import FORMATS, parse_lines
 
 _bus: Bus | None = None
 _store: Store | None = None
@@ -109,15 +110,38 @@ def _short(e: Exception) -> str:
 
 
 MAX_REPORTED_ERRORS = 20
+MAX_RAW_BODY = 5 * 1024 * 1024
+
+
+def _parse_raw(body: bytes, fmt: str, service: str, multiline: bool) -> list[LogLine]:
+    """Raw mode (`?format=...`): any text, one log per line (stack traces
+    joined), parsed like the agent does. Nothing is rejected."""
+    text = body.decode("utf-8", errors="replace")
+    return parse_lines(text.split("\n"), fmt, service, multiline=multiline)
 
 
 @app.post("/ingest")
 async def ingest(request: Request, authorization: str = Header(default=""),
-                 x_api_key: str = Header(default="")):
+                 x_api_key: str = Header(default=""), format: str = "", service: str = "",
+                 multiline: bool = True):
     denied = await _auth_error(authorization, x_api_key)
     if denied is not None:
         return denied
     body = await request.body()
+    if format:
+        if format not in FORMATS:
+            return Response(json.dumps({"detail": f"unknown format; use one of {', '.join(FORMATS)}"}),
+                            status_code=400, media_type="application/json")
+        if len(body) > MAX_RAW_BODY:
+            return Response(json.dumps({"detail": "body too large (max 5 MB per request)"}),
+                            status_code=413, media_type="application/json")
+        svc = (service or "unknown").strip()[:200] or "unknown"
+        lines = await run_in_threadpool(_parse_raw, body, format, svc, multiline)
+        assert _bus is not None
+        if lines:
+            _bus.publish_batch([l.to_json() for l in lines])
+        return Response(json.dumps({"accepted": len(lines)}), status_code=202,
+                        media_type="application/json")
     try:
         lines, errors = _parse(body)
     except Exception as e:  # noqa: BLE001 - surface parse errors to the client

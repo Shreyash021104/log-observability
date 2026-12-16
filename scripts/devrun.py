@@ -1,5 +1,5 @@
 """Run the whole pipeline locally with one command: ingest API, indexer,
-alerter, dashboard, three sample services, and the log agent. Ctrl+C stops all.
+alerter, dashboard, five sample services (JSON, nginx and Python text logs), and the log agent. Ctrl+C stops all.
 
     python scripts/devrun.py          # everything
     python scripts/devrun.py --demo   # only the sample services + agent
@@ -27,6 +27,8 @@ DEMO = [
     ["-m", "app", "sample", "api", "6", "0.04"],
     ["-m", "app", "sample", "worker", "3", "0.02"],
     ["-m", "app", "sample", "auth", "2", "0.05"],
+    ["-m", "app", "sample", "web", "4", "0.03", "nginx"],      # plain-text access log
+    ["-m", "app", "sample", "billing", "1", "0.08", "python"],  # Python logging + tracebacks
     ["-m", "app", "agent"],
 ]
 

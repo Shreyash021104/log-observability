@@ -77,6 +77,13 @@
   .kv td.v { font-family:ui-monospace,monospace; word-break:break-all; } .kv td.a { white-space:nowrap; width:1%; text-align:right; }
   .lines td { font-size:12px; } .lines tr.anchor td { background:rgba(110,231,183,.12); } .lines tr[data-id] { cursor:pointer; }
   .off { color:var(--muted); font-family:ui-monospace,monospace; white-space:nowrap; text-align:right; }
+  textarea { width:100%; min-height:130px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px; font:12px/1.45 ui-monospace,monospace; resize:vertical; }
+  .src-grid { display:grid; grid-template-columns:5fr 3fr; gap:20px; }
+  .src-grid pre { background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; font-size:12px; margin:0; white-space:pre-wrap; word-break:break-all; }
+  .fmt { font-family:ui-monospace,monospace; font-size:11px; color:var(--accent); }
+  .pv-msg { white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; font-family:ui-monospace,monospace; font-size:12px; }
+  .pv-f { color:var(--muted); font-family:ui-monospace,monospace; font-size:11px; word-break:break-all; }
+  @media (max-width:820px){ .src-grid{grid-template-columns:1fr;} }
   @media (max-width:820px){ .storage-cards{grid-template-columns:repeat(2,1fr);} .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
     .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
@@ -121,6 +128,39 @@
     <div class="tablewrap">
       <table><thead><tr><th>Time</th><th>Service</th><th>Level</th><th>Message</th><th>Trace</th></tr></thead>
       <tbody id="rows"></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel" id="sources-panel">
+    <h2>Add a log source</h2>
+    <div class="hint">The agent ships any text log: JSON from any logger, Docker container logs, logfmt, nginx or Apache access logs, syslog, or plain text.
+      Stack traces are kept together as one log. Paste a few lines to see exactly how they will be stored (nothing is saved).</div>
+    <div class="controls">
+      <label>Format
+        <select id="src-format">
+          <option value="auto">auto-detect</option><option value="json">json</option><option value="docker">docker</option>
+          <option value="logfmt">logfmt</option><option value="nginx">nginx / apache</option><option value="syslog">syslog</option><option value="text">plain text</option>
+        </select>
+      </label>
+      <label>Service <input type="text" id="src-service" value="my-app" maxlength="200" style="min-width:120px;flex:0 1 160px" /></label>
+      <label><input type="checkbox" id="src-multiline" checked /> join stack traces</label>
+      <span class="muted" style="font-size:12px">Examples:</span>
+      <button type="button" class="small" data-example="nginx">nginx</button>
+      <button type="button" class="small" data-example="python">Python traceback</button>
+      <button type="button" class="small" data-example="docker">Docker</button>
+      <button type="button" class="small" data-example="pino">Node (pino)</button>
+      <button type="button" class="small" data-example="logfmt">logfmt</button>
+      <button type="button" class="small" data-example="syslog">syslog</button>
+    </div>
+    <textarea id="src-text" spellcheck="false" placeholder="Paste lines from your log file here"></textarea>
+    <div class="controls" style="margin-top:8px"><button type="button" class="primary" id="src-preview">Preview</button><span class="muted" id="src-summary"></span></div>
+    <div class="formerr" id="src-err"></div>
+    <div class="src-grid">
+      <div class="tablewrap" style="max-height:360px">
+        <table><thead><tr><th>Parsed as</th><th>Time</th><th>Level</th><th>Service</th><th>Message and fields</th></tr></thead>
+        <tbody id="src-rows"><tr><td colspan="5" class="muted">Pick an example or paste your own lines, then press Preview.</td></tr></tbody></table>
+      </div>
+      <div><h2>Ship it</h2><pre id="src-howto"></pre></div>
     </div>
   </div>
 
@@ -724,11 +764,79 @@ $("k-rows").addEventListener("click", async (ev) => {
 });
 $("signout").addEventListener("click", () => { saveToken(""); location.reload(); });
 
+// ---- add a log source: preview parsing ----
+const EXAMPLES = {
+  nginx: `203.0.113.9 - - [16/Dec/2026:12:00:01 +0000] "GET /api/orders HTTP/1.1" 200 512 "-" "Mozilla/5.0"
+203.0.113.9 - - [16/Dec/2026:12:00:02 +0000] "POST /api/checkout HTTP/1.1" 502 157 "https://shop.example/cart" "Mozilla/5.0"
+198.51.100.4 - - [16/Dec/2026:12:00:03 +0000] "GET /missing HTTP/1.1" 404 0 "-" "curl/8.5.0"`,
+  python: `2026-12-16 12:00:01,204 INFO billing.worker: charging invoice inv_42
+2026-12-16 12:00:01,377 ERROR billing.worker: charge failed
+Traceback (most recent call last):
+  File "/app/billing/worker.py", line 88, in charge
+    resp = gateway.charge(invoice)
+  File "/app/billing/gateway.py", line 31, in charge
+    raise TimeoutError("gateway did not answer in 5s")
+TimeoutError: gateway did not answer in 5s
+2026-12-16 12:00:02,010 WARNING billing.worker: retrying inv_42 in 30s`,
+  docker: `{"log":"Server listening on :8080\\n","stream":"stdout","time":"2026-12-16T12:00:00.123456789Z"}
+{"log":"{\\"level\\":\\"error\\",\\"msg\\":\\"db ping failed\\",\\"err\\":\\"connection refused\\"}\\n","stream":"stderr","time":"2026-12-16T12:00:05.5Z"}`,
+  pino: `{"level":30,"time":1797422400123,"pid":7,"hostname":"api-1","reqId":"req-1","msg":"request completed","responseTime":12}
+{"level":50,"time":1797422401456,"pid":7,"hostname":"api-1","reqId":"req-2","msg":"payment declined","err":{"type":"Error","message":"card expired"}}`,
+  logfmt: `time=2026-12-16T12:00:00Z level=info msg="cache warmed" keys=1200 took=85ms
+time=2026-12-16T12:00:04Z level=warn msg="slow query" table=orders duration=1.8s trace_id=4bf92f3577b34da6`,
+  syslog: `Dec 16 12:00:00 web1 sshd[2211]: Accepted publickey for deploy from 192.0.2.10 port 52814
+Dec 16 12:00:09 web1 kernel: Out of memory: Killed process 9182 (java)`,
+};
+function srcHowTo() {
+  const host = location.hostname || "localhost";
+  const fmt = $("src-format").value, svc = $("src-service").value.trim() || "my-app";
+  const flags = (fmt !== "auto" ? ` --format ${fmt}` : "") + ` --service ${svc}` + ($("src-multiline").checked ? "" : " --no-multiline");
+  const key = authState && authState.ingestLocked ? "LOGSCOPE_API_KEY=lsk_... " : "";
+  $("src-howto").textContent = `# Tail a file with the agent:
+${key}INGEST_URL=http://${host}:8081/ingest python -m app agent${flags} /var/log/${svc}.log
+
+# Docker containers (json-file driver; service = short container id):
+${key}python -m app agent --format docker /var/lib/docker/containers/*/*-json.log
+
+# Or send raw lines with curl:
+curl -X POST "http://${host}:8081/ingest?format=${fmt}&service=${encodeURIComponent(svc)}" \\
+  ${key ? '-H "X-API-Key: lsk_..." ' : ""}--data-binary @/var/log/${svc}.log`;
+}
+function fieldsText(f) {
+  return Object.entries(f || {}).map(([k,v]) => `${k}=${v}`).join("  ");
+}
+async function previewSource() {
+  $("src-err").textContent = "";
+  const body = { text: $("src-text").value, format: $("src-format").value,
+                 service: $("src-service").value, multiline: $("src-multiline").checked };
+  if (!body.text.trim()) { $("src-err").textContent = "Paste some log lines first."; return; }
+  let r = await fetch("/api/sources/preview", { method:"POST", headers:{ "Content-Type":"application/json", ...authHeaders() }, body: JSON.stringify(body) });
+  if (r.status === 401) { await api("/api/services"); r = await fetch("/api/sources/preview", { method:"POST", headers:{ "Content-Type":"application/json", ...authHeaders() }, body: JSON.stringify(body) }); }
+  const res = await r.json().catch(()=>null);
+  if (!r.ok) { $("src-err").textContent = errText(res); return; }
+  const by = Object.entries(res.formats).map(([k,v]) => `${k} ${v}`).join(", ");
+  $("src-summary").textContent = `${res.lines_in} lines became ${res.total_records} logs (${by})` + (res.total_records > res.records.length ? `; showing the first ${res.records.length}` : "");
+  $("src-rows").innerHTML = res.records.map(x => `<tr>
+    <td class="fmt">${esc(x.format)}${x.lines > 1 ? `<div class="muted">${x.lines} lines</div>` : ""}</td>
+    <td class="ts">${esc(fmtFull(x.time))}</td>
+    <td><span class="lvl ${esc(x.level)}">${esc(x.level)}</span></td>
+    <td class="svc">${esc(x.service)}</td>
+    <td><div class="pv-msg">${esc(x.message)}</div>${x.trace_id ? `<div class="pv-f">trace_id=${esc(x.trace_id)}</div>` : ""}<div class="pv-f">${esc(fieldsText(x.fields))}</div></td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">No log lines found.</td></tr>`;
+}
+document.querySelectorAll("[data-example]").forEach(b => b.addEventListener("click", () => {
+  const k = b.dataset.example; $("src-text").value = EXAMPLES[k]; $("src-format").value = "auto";
+  srcHowTo(); previewSource();
+}));
+$("src-preview").addEventListener("click", previewSource);
+["src-format","src-service","src-multiline"].forEach(id => $(id).addEventListener("input", srcHowTo));
+srcHowTo();
+
 function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
 ["q","service","level","range"].forEach(id => $(id).addEventListener("input", () => { saveHash(); refresh(); }));
-loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys);
+loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys).then(srcHowTo);
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);

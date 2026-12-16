@@ -1,5 +1,7 @@
-"""A lightweight log shipper (a tiny Fluent Bit): tails one or more NDJSON log
-files, batches new lines, and POSTs them to the ingest API.
+"""A lightweight log shipper (a tiny Fluent Bit): tails one or more log files,
+parses each line into a structured log (JSON, Docker, logfmt, nginx, syslog or
+plain text, see app/parsers.py), joins multiline stack traces, batches the
+records, and POSTs them to the ingest API.
 
 Delivery guarantees (the same at-least-once promise the rest of the pipeline
 makes):
@@ -33,6 +35,8 @@ from queue import Empty, Queue
 from typing import Callable, Optional
 
 import httpx
+
+from .parsers import FORMATS, Assembler, parse_record, service_from_path
 
 POLL_SECONDS = 0.3
 MAX_BACKOFF_SECONDS = 30.0
@@ -115,23 +119,63 @@ def read_new_lines(path: str, inode: int, offset: int) -> tuple[int, int, list[I
             if not raw or not raw.endswith(b"\n"):
                 break  # nothing more, or a partial line still being written
             offset += len(raw)
-            line = raw.strip().decode("utf-8", errors="replace")
-            if line:
+            # Keep leading spaces: an indented line is part of a stack trace.
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line.strip():
                 items.append(Item(path, line, inode, offset))
     return inode, offset, items
 
 
-def _tail(path: str, out: Queue, stop: threading.Event, offsets: OffsetStore) -> None:
+class RecordReader:
+    """Turns the raw lines of one file into shippable records: multiline
+    records are joined, then each is parsed into LogScope's JSON shape.
+
+    A record keeps the byte offset of its LAST line, so its offset is only
+    committed after the whole record was accepted. A record still waiting for
+    more lines is released when a poll finds nothing new (`idle`)."""
+
+    def __init__(self, path: str, fmt: str = "auto", service: Optional[str] = None,
+                 multiline: bool = True):
+        if fmt not in FORMATS:
+            raise ValueError(f"unknown format {fmt!r}; use one of {', '.join(FORMATS)}")
+        self.path = path
+        self.fmt = fmt
+        self.service = service or service_from_path(path)
+        self.asm = Assembler(multiline=multiline)
+
+    def _to_item(self, text: str, last: Item) -> Item:
+        rec = parse_record(text, self.fmt, self.service)
+        return Item(last.path, rec.to_json(), last.inode, last.end_offset)
+
+    def feed(self, items: list[Item]) -> list[Item]:
+        out: list[Item] = []
+        for it in items:
+            for text, last in self.asm.push(it.line, it):
+                out.append(self._to_item(text, last))
+        return out
+
+    def idle(self) -> list[Item]:
+        return [self._to_item(t, last) for t, last in self.asm.flush()]
+
+
+def _put(out: Queue, it: Item, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            out.put(it, timeout=0.5)  # blocks while the shipper is backed up
+            return
+        except Exception:  # noqa: BLE001 - queue.Full; retry until stop
+            continue
+
+
+def _tail(path: str, out: Queue, stop: threading.Event, offsets: OffsetStore,
+          reader: Optional[RecordReader] = None) -> None:
+    reader = reader or RecordReader(path)
     inode, offset = start_position(path, offsets)
     while not stop.is_set():
         inode, offset, items = read_new_lines(path, inode, offset)
-        for it in items:
-            while not stop.is_set():
-                try:
-                    out.put(it, timeout=0.5)  # blocks while the shipper is backed up
-                    break
-                except Exception:  # noqa: BLE001 - queue.Full; retry until stop
-                    continue
+        ready = reader.feed(items) if items else reader.idle()
+        for it in ready:
+            _put(out, it, stop)
         time.sleep(POLL_SECONDS)
 
 
@@ -201,6 +245,42 @@ class Shipper:
             self.sleep(min(0.2, max(0.0, end - time.time())))
 
 
+DEFAULT_FILES = ["logs/api.log", "logs/worker.log", "logs/auth.log", "logs/web.log", "logs/billing.log"]
+
+
+def parse_args(argv: list[str]) -> dict:
+    """`agent [--format F] [--service NAME] [--no-multiline] [files...]`.
+    Defaults come from AGENT_FORMAT, AGENT_SERVICE and AGENT_MULTILINE."""
+    fmt = os.getenv("AGENT_FORMAT", "auto") or "auto"
+    service = os.getenv("AGENT_SERVICE") or None
+    multiline = os.getenv("AGENT_MULTILINE", "true").strip().lower() not in ("0", "false", "no")
+    files: list[str] = []
+    it = iter(argv)
+    for a in it:
+        if a in ("--format", "-f", "--service", "-s"):
+            v = next(it, None)
+            if v is None:
+                raise ValueError(f"{a} needs a value")
+            if a in ("--format", "-f"):
+                fmt = v
+            else:
+                service = v
+        elif a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+        elif a.startswith("--service="):
+            service = a.split("=", 1)[1]
+        elif a == "--no-multiline":
+            multiline = False
+        elif a.startswith("-"):
+            raise ValueError(f"unknown option {a}")
+        else:
+            files.append(a)
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}; use one of {', '.join(FORMATS)}")
+    return {"files": files or list(DEFAULT_FILES), "fmt": fmt, "service": service,
+            "multiline": multiline}
+
+
 def request_headers(api_key: str = "") -> dict:
     headers = {"Content-Type": "application/x-ndjson"}
     if api_key:
@@ -209,15 +289,17 @@ def request_headers(api_key: str = "") -> dict:
 
 
 def run(files: list[str], ingest_url: str, batch_size: int = 100, flush_every: float = 1.0,
-        state_file: Optional[str] = None, api_key: Optional[str] = None) -> None:
+        state_file: Optional[str] = None, api_key: Optional[str] = None,
+        fmt: str = "auto", service: Optional[str] = None, multiline: bool = True) -> None:
     from .config import cfg
 
     headers = request_headers(cfg.api_key if api_key is None else api_key)
     offsets = OffsetStore(state_file or cfg.agent_state_file)
     q: Queue = Queue(maxsize=5000)
     stop = threading.Event()
-    for path in files:
-        threading.Thread(target=_tail, args=(path, q, stop, offsets), daemon=True).start()
+    readers = [RecordReader(p, fmt, service, multiline) for p in files]  # validates fmt early
+    for path, reader in zip(files, readers):
+        threading.Thread(target=_tail, args=(path, q, stop, offsets, reader), daemon=True).start()
 
     def handle(*_):
         stop.set()
@@ -225,7 +307,7 @@ def run(files: list[str], ingest_url: str, batch_size: int = 100, flush_every: f
     signal.signal(signal.SIGINT, handle)
     signal.signal(signal.SIGTERM, handle)
 
-    print(f"agent tailing {files} -> {ingest_url} (offsets in {offsets.path}, "
+    print(f"agent tailing {files} as {fmt} -> {ingest_url} (offsets in {offsets.path}, "
           f"api key {'set' if 'Authorization' in headers else 'not set'})", flush=True)
     client = httpx.Client(timeout=5)
 

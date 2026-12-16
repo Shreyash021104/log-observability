@@ -79,6 +79,17 @@ jobs:
           done
           [ "$n" -gt 20 ]
 
+      - name: Check plain-text logs are parsed (nginx and Python text)
+        run: |
+          for i in $(seq 1 30); do
+            web=$(curl -fsS "http://127.0.0.1:8080/api/search?range=5m&service=web&limit=5" | python3 -c "import sys,json; r=json.load(sys.stdin); print(sum(1 for x in r if x['fields'].get('method')))" || echo 0)
+            billing=$(curl -fsS "http://127.0.0.1:8080/api/search?range=5m&service=billing&limit=5" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" || echo 0)
+            echo "attempt $i: web=$web billing=$billing"
+            if [ "$web" -gt 0 ] && [ "$billing" -gt 0 ]; then break; fi
+            sleep 2
+          done
+          [ "$web" -gt 0 ] && [ "$billing" -gt 0 ]
+
       - name: Check retention defaults and day partitions
         run: |
           curl -fsS http://127.0.0.1:8080/api/storage | python3 -c "

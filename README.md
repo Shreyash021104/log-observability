@@ -1,7 +1,8 @@
 # LogScope
 
-Self-hosted logs and alerts on just Postgres and Redis: ship logs, search them,
-turn any search into an alert, and keep disk use bounded with day-by-day retention.
+Self-hosted logs and alerts on just Postgres and Redis: ship any log file
+(JSON, Docker, nginx, syslog or plain text), search it, turn any search into an
+alert, and keep disk use bounded with day-by-day retention.
 
 ## Quick start (one command, no API keys)
 
@@ -12,7 +13,7 @@ docker compose up --build
 ```
 
 This starts Postgres, Redis, the ingest API, indexer, alerter and dashboard,
-plus three fake services and the shipping agent so there is data to look at
+plus five fake services (JSON, an nginx access log, Python text logs) and the shipping agent so there is data to look at
 right away. Logs are kept for 7 days (`RETENTION_DAYS=7 docker compose up` to
 change it). Leave out the demo data with `docker compose up --build --scale demo=0`
 and point your own agent at `http://localhost:8081/ingest`. Ports listen on
@@ -25,6 +26,64 @@ pull request and checks that logs become searchable.
   <br>
   <em>Live log volume & error-rate charts, full-text log explorer, and a threshold alert firing on a deliberate error spike. (<a href="docs/demo.mp4">full-quality video</a>)</em>
 </p>
+
+## Ship any log file
+
+Point the agent at the files you already have. It works out the format line by
+line, keeps stack traces together, and never drops a line it cannot parse: the
+worst case is a plain-text log with the whole line as its message.
+
+```bash
+python -m app agent /var/log/myapp.log                              # auto-detect, service "myapp"
+python -m app agent --format nginx --service web /var/log/nginx/access.log
+python -m app agent --format docker /var/lib/docker/containers/*/*-json.log
+curl -X POST "localhost:8081/ingest?format=auto&service=cron" --data-binary @/var/log/cron.log
+```
+
+| Format | What it reads | What you get |
+|---|---|---|
+| `json` | Any JSON object per line: pino/bunyan, zap, logrus, winston, structlog, `journalctl -o json` | `msg`/`message`/`MESSAGE`, `level` (also pino's 30/40/50 and syslog `PRIORITY`), `time`/`ts` (ISO or epoch s/ms/us), `service`/`name`/`_SYSTEMD_UNIT`, `trace_id`/`traceId`; every other key becomes a field (nested keys as `err.type`) |
+| `docker` | Docker's default json-file driver (`{"log":..,"stream":..,"time":..}`) | The inner line parsed again, so a JSON app in a container keeps its fields; `stream` field; service is the short container id |
+| `logfmt` | `time=... level=warn msg="slow query" duration=1.8s` | Same mapping as JSON |
+| `nginx` | nginx or Apache combined/common access logs | `method`, `path`, `status`, `bytes`, `remote_addr`, `user_agent`; 5xx is error, 4xx is warn |
+| `syslog` | `Dec 16 12:00:00 web1 sshd[2211]: ...` | Service from the program name, `host` and `pid` fields |
+| `text` | Anything else, like Python's `2026-12-16 12:00:01,377 ERROR ...` | Leading timestamp and level word recognised, `trace_id=...` picked up |
+
+**Stack traces become one log.** A line that is indented, starts with
+`Traceback`, `Caused by:` or `... 3 more`, or (after a timestamped line) does
+not start a new timestamped line, is glued to the log before it. So a Python
+`logger.exception()` is one error with its whole traceback in the drawer, not
+seven separate info lines. Records are capped at 500 lines; `--no-multiline`
+turns joining off. JSON and access-log lines never take unindented
+continuations.
+
+**Try it before you ship it.** The dashboard's **Add a log source** panel
+takes a few pasted lines (or one of six examples), shows exactly how each will
+be stored, and prints the agent and curl commands to use.
+
+<p align="center">
+  <img src="docs/log-sources.png" alt="Add a log source panel: nine pasted Python log lines parsed into three logs, the error keeping its seven-line traceback, next to the agent and curl commands" width="100%" />
+  <br>
+  <em>Real screenshot from a local run: nine Python log lines became three logs; the error keeps its traceback.</em>
+</p>
+
+| Agent option | Env var | Default |
+|---|---|---|
+| `--format F` | `AGENT_FORMAT` | `auto` (`json`, `docker`, `logfmt`, `nginx`, `syslog`, `text`) |
+| `--service NAME` | `AGENT_SERVICE` | the file name without extension |
+| `--no-multiline` | `AGENT_MULTILINE=false` | joining on |
+
+| Endpoint | What it does |
+|---|---|
+| `POST /ingest?format=F&service=NAME` | Raw text body (max 5 MB), parsed and joined like the agent does. Without `format`, `/ingest` still expects LogScope JSON as before |
+| `POST /api/sources/preview` | `{"text": "...", "format": "auto", "service": "x"}` returns how each record would be stored. Stores nothing; max 64 KB; needs a read key once reads are locked |
+
+Parsing cost, measured on one core of a 2.3 GHz Xeon (Python 3.13): about
+43,000 nginx lines, 61,000 JSON lines and 77,000 plain-text lines per second.
+
+Limits worth knowing: only one format per agent process (run a second agent
+for a second kind of file), no custom regex patterns yet, and syslog lines
+carry no year, so the current year is assumed.
 
 ## Alert on any search
 
@@ -264,8 +323,8 @@ duplicates. Level names are normalized (`ERROR`, `Warning`, `fatal` become
 ## Architecture
 
 ```
- sample svc ─┐   (writes NDJSON
- sample svc ─┼──  to log files)      ┌──────────────┐        ┌──────────────────┐
+ sample svc ─┐   (JSON, nginx,
+ sample svc ─┼──  plain text)        ┌──────────────┐        ┌──────────────────┐
  sample svc ─┘         │             │  Ingest API  │        │   Redis Stream    │
                        ▼             │  (FastAPI)   │  XADD  │  (buffer, consumer│
                  ┌───────────┐  POST │  parse JSON, ├───────▶│   group, MAXLEN)  │
@@ -296,7 +355,7 @@ The classic stack for this job is Fluent Bit + Kafka + Elasticsearch. LogScope k
 
 | Role | Classic choice | LogScope | Why |
 |---|---|---|---|
-| Log shipping | Fluent Bit | Custom Python file-tailing agent | Same job (tail, batch, ship); no extra runtime |
+| Log shipping | Fluent Bit | Custom Python file-tailing agent with parsers | Same job (tail, parse, join stack traces, batch, ship); no extra runtime |
 | Buffer | Kafka | **Redis Streams** (consumer group) | Lighter; same at-least-once semantics |
 | Index/search | Elasticsearch | **Postgres full-text** (`tsvector`+GIN) | Real full-text + aggregation at this scale, no ES cluster to run |
 | Dashboard | Grafana/React | FastAPI + Chart.js | Self-contained, purpose-built for this data |
@@ -341,7 +400,8 @@ python scripts/migrate.py
 python -m pytest -q
 ```
 
-They cover: API keys (key shown once and stored as a hash, admin token needed to
+They cover: log parsing (every format above, multiline joining, raw-text
+ingest, the preview API, offsets of joined records), API keys (key shown once and stored as a hash, admin token needed to
 manage keys, first ingest key locks ingest, first read key locks reads, scopes
 cannot be mixed, revocation, last-used tracking, 503 when the key list is
 unavailable, agent holds lines on 401/403), retention and day partitions (upgrade from an unpartitioned table keeps
@@ -381,6 +441,7 @@ python -m app ingest        # ingest API        python -m app dashboard
 python -m app indexer       # stream → Postgres  python -m app alerter
 python -m app sample api 6 0.04   # a fake service: 6 logs/s, 4% errors
 python -m app agent               # tail logs/*.log → ingest
+python -m app agent --format nginx --service web /var/log/nginx/access.log
 ```
 
 ## What I'd change at 10× scale

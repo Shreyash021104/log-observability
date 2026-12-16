@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-16
+
+### Added
+- **Ship any log file.** The agent parses each line before sending it:
+  JSON from common loggers (pino/bunyan numeric levels, zap, logrus, winston,
+  structlog, `journalctl -o json`), Docker json-file logs (the inner line is
+  parsed again), logfmt, nginx/Apache combined access logs (5xx is error, 4xx
+  is warn), BSD syslog files, and plain text with a timestamp and level word.
+  `--format auto` (default) picks per line; nothing is rejected any more.
+- **Stack traces stay together.** Python tracebacks, Java stack traces with
+  `Caused by:` and other indented continuation lines become one log, not one
+  per line (at most 500 lines). `--no-multiline` turns it off.
+- `python -m app agent --format F --service NAME FILE...`, also as
+  `AGENT_FORMAT`, `AGENT_SERVICE`, `AGENT_MULTILINE`. The default service
+  name is the file name (or the short container id for Docker logs).
+- **Raw-text ingest.** `POST /ingest?format=auto&service=NAME` takes any text
+  body (up to 5 MB) and parses it the same way, so `curl --data-binary @file`
+  works without the agent.
+- **Add a log source** panel in the dashboard: paste lines (or pick one of six
+  examples), see exactly how they will be stored, and copy the agent or curl
+  command. Backed by `POST /api/sources/preview` (read-key protected, stores
+  nothing, max 64 KB).
+- Demo now includes an nginx access log (`web`) and a Python service writing
+  plain-text logs with tracebacks (`billing`).
+- LAUNCH.md with draft launch posts (drafts only, for Shreyash to rewrite).
+
+### Fixed
+- Plain-text, Docker and third-party JSON lines were rejected by the ingest API
+  with 400 and then skipped by the agent, so they never reached Postgres.
+- The agent stripped leading spaces from every line; indentation is now kept.
+- `pyproject.toml` version was stuck at 1.2.0.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added

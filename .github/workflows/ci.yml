@@ -110,6 +110,25 @@ jobs:
           print('auth ok:', a)
           "
 
+      - name: Check ingest usage is counted, and a keyless quota is enforced
+        run: |
+          curl -fsS http://127.0.0.1:8080/api/usage | python3 -c "
+          import sys, json
+          u = json.load(sys.stdin)
+          rows = {r['sender']: r for r in u['senders']}
+          assert rows['open']['today'] > 20 and sum(rows['open']['perMinute']) > 0, u
+          print('usage ok:', rows['open']['today'], 'lines today from keyless senders')
+          "
+          # Restart ingest with a tiny keyless quota and check it answers 429.
+          OPEN_INGEST_DAILY_QUOTA=1 docker compose up -d --no-deps ingest
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8081/ingest -d '{"service":"ci","message":"over quota"}' || echo 000)
+            echo "attempt $i: $code"
+            if [ "$code" = "429" ]; then break; fi
+            sleep 2
+          done
+          [ "$code" = "429" ]
+
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color --tail 80

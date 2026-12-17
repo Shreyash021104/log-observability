@@ -11,7 +11,12 @@ A cooldown equal to the rule's window prevents alert storms: once fired, a rule
 stays quiet for one window even if the condition persists. For user rules the
 last-fired time is stored in Postgres, so restarting the alerter does not
 re-page anyone for an incident that already paged them. Every fire is written
-to the alert_events table, which the dashboard shows as alert history."""
+to the alert_events table, which the dashboard shows as alert history.
+
+Ingest quota warnings: every check also looks at each sender's daily quota
+(app/limits.py). At 80% it sends one warning and at 100% (or the first batch
+refused for the quota) one more, to ALERT_WEBHOOK, once per sender per UTC
+day. Both are recorded in alert history like any other alert."""
 from __future__ import annotations
 
 import signal
@@ -23,6 +28,7 @@ import httpx
 
 from .config import cfg
 from .db import Store
+from .limits import OPEN_SENDER, Limiter, day_of, sender_for_key
 
 CHECK_EVERY_SECONDS = 15
 BUILTIN_RULE_NAME = "Built-in: error spike"
@@ -144,9 +150,62 @@ def evaluate_builtin(
     return now
 
 
+QUOTA_WARN_PCT = 80
+
+
+def quota_text(name: str, used: int, quota: int, level: int) -> str:
+    if level >= 100:
+        return (f"⛔ Ingest quota reached for {name}: {used:,} of {quota:,} lines today. "
+                f"New logs from it are refused (and held by the agent) until 00:00 UTC.")
+    return (f"⚠️ Ingest quota {level}% used for {name}: {used:,} of {quota:,} lines today. "
+            f"At 100% new logs from it are refused until 00:00 UTC.")
+
+
+def evaluate_quotas(
+    store: Store,
+    limiter: Limiter,
+    now: datetime,
+    webhook: str,
+    open_quota: int = 0,
+    send: Callable[[str, str], str] = deliver,
+) -> list[dict]:
+    """Warn once per sender per UTC day at 80% and at 100% of its daily
+    quota. Returns the warnings sent."""
+    senders = [(sender_for_key(k["id"]), k["name"], k["daily_quota"])
+               for k in store.list_keys()
+               if k["scope"] == "ingest" and k["active"] and k["daily_quota"]]
+    if open_quota:
+        senders.append((OPEN_SENDER, "No key (open ingest)", open_quota))
+    if not senders:
+        return []
+    usage = limiter.usage([s for s, _, _ in senders], now.timestamp())
+    day = day_of(now.timestamp())
+    sent: list[dict] = []
+    for sender, name, quota in senders:
+        u = usage[sender]
+        used = u["today"]
+        if used >= quota or u["quotaRefusedToday"]:
+            level = 100
+        elif used * 100 >= quota * QUOTA_WARN_PCT:
+            level = QUOTA_WARN_PCT
+        else:
+            continue
+        if not limiter.mark_notice(sender, day, level):
+            continue
+        if level == 100:
+            limiter.mark_notice(sender, day, QUOTA_WARN_PCT)  # skip a late 80% warning
+        status = send(webhook, quota_text(name, used, quota, level))
+        store.record_alert(None, f"Ingest quota {level}%: {name}", used, quota, 86400, status, now)
+        sent.append({"sender": sender, "level": level, "used": used, "delivery": status})
+    return sent
+
+
 def run() -> None:
     store = Store(cfg.database_url)
     store.migrate()
+    import redis
+
+    limiter = Limiter(redis.Redis.from_url(cfg.redis_url, decode_responses=True))
     print(
         f"alerter: built-in rule >= {cfg.alert_threshold} errors within "
         f"{cfg.alert_window_seconds}s; plus user rules from the dashboard",
@@ -171,6 +230,7 @@ def run() -> None:
                 cfg.alert_window_seconds, cfg.alert_webhook,
             )
             evaluate_rules(store, now)
+            evaluate_quotas(store, limiter, now, cfg.alert_webhook, cfg.open_daily_quota)
         except Exception as e:  # noqa: BLE001
             print(f"alerter query error: {e}", flush=True)
         # sleep in small steps so shutdown is responsive

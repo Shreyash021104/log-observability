@@ -120,12 +120,21 @@ class KeyCache:
         return bool((self._snapshot or {}).get(scope))
 
     def check(self, scope: str, key: str) -> bool:
+        return self.lookup(scope, key) is not None
+
+    def lookup(self, scope: str, key: str) -> Optional[int]:
+        """The id of the active key of this scope, or None. Marks it used."""
         if not key:
-            return False
+            return None
         self.refresh()
         key_id = (self._snapshot or {}).get(scope, {}).get(hash_key(key))
         if key_id is None:
-            return False
+            return None
         with self._lock:
             self._used.add(key_id)
-        return True
+        return key_id
+
+    def limits_for(self, key_id: int) -> tuple[int, int]:
+        """(rate_limit, daily_quota) of a key from the last snapshot; 0 means
+        no limit. Limit changes apply within the cache TTL, like revocation."""
+        return tuple((self._snapshot or {}).get("limits", {}).get(key_id, (0, 0)))  # type: ignore[return-value]

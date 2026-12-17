@@ -108,9 +108,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
   last_used_at  timestamptz,
   revoked_at    timestamptz
 );
+-- v1.6.0: per-key ingest limits. NULL means no limit.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rate_limit integer CHECK (rate_limit > 0);
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS daily_quota bigint CHECK (daily_quota > 0);
 """
 
-KEY_COLUMNS = "id, name, scope, prefix, created_at, last_used_at, revoked_at"
+KEY_COLUMNS = "id, name, scope, prefix, created_at, last_used_at, revoked_at, rate_limit, daily_quota"
 
 
 def _key_row(r) -> dict:
@@ -123,6 +126,8 @@ def _key_row(r) -> dict:
         "last_used_at": r[5].isoformat() if r[5] else None,
         "revoked_at": r[6].isoformat() if r[6] else None,
         "active": r[6] is None,
+        "rate_limit": r[7],
+        "daily_quota": r[8],
     }
 
 RULE_COLUMNS = (
@@ -506,14 +511,33 @@ class Store:
         return _key_row(r) if r else None
 
     def active_key_hashes(self) -> dict:
-        """{scope: {key_hash: id}} for every active key; what KeyCache loads."""
+        """{scope: {key_hash: id}} for every active key, plus "limits":
+        {id: (rate_limit, daily_quota)} for keys that have a limit; what
+        KeyCache loads."""
         out: dict = {s: {} for s in ("ingest", "read")}
+        limits: dict = {}
         with self.pool.connection() as conn:
-            for kid, scope, h in conn.execute(
-                "SELECT id, scope, key_hash FROM api_keys WHERE revoked_at IS NULL"
+            for kid, scope, h, rate, quota in conn.execute(
+                "SELECT id, scope, key_hash, rate_limit, daily_quota FROM api_keys "
+                "WHERE revoked_at IS NULL"
             ).fetchall():
                 out.setdefault(scope, {})[h] = kid
+                if rate or quota:
+                    limits[kid] = (rate or 0, quota or 0)
+        out["limits"] = limits
         return out
+
+    def set_key_limits(self, key_id: int, rate_limit: Optional[int],
+                       daily_quota: Optional[int]) -> Optional[dict]:
+        """Set (or clear, with None) an ingest key's limits. None if there is
+        no such key."""
+        with self.pool.connection() as conn:
+            r = conn.execute(
+                f"UPDATE api_keys SET rate_limit = %s, daily_quota = %s WHERE id = %s "
+                f"RETURNING {KEY_COLUMNS}",
+                (rate_limit, daily_quota, key_id),
+            ).fetchone()
+        return _key_row(r) if r else None
 
     def touch_keys(self, ids: set) -> None:
         if not ids:

@@ -22,6 +22,9 @@ makes):
 * An auth failure (401/403: missing, wrong or revoked API key) is a config
   problem, not a bad batch, so the agent holds the lines and keeps retrying
   until a valid key is set, instead of skipping them.
+* A 429 (the key's rate limit or daily quota was hit) is also held, and the
+  agent waits as long as the server's Retry-After header says (capped at
+  MAX_RETRY_AFTER_SECONDS, then asks again) instead of hammering it.
 """
 from __future__ import annotations
 
@@ -40,6 +43,8 @@ from .parsers import FORMATS, Assembler, parse_record, service_from_path
 
 POLL_SECONDS = 0.3
 MAX_BACKOFF_SECONDS = 30.0
+# Longest pause taken on one Retry-After (a quota can reset hours away).
+MAX_RETRY_AFTER_SECONDS = 300.0
 
 
 @dataclass
@@ -179,11 +184,22 @@ def _tail(path: str, out: Queue, stop: threading.Event, offsets: OffsetStore,
         time.sleep(POLL_SECONDS)
 
 
+def parse_retry_after(value) -> Optional[float]:
+    """Seconds from a Retry-After header (the delay form; LogScope never sends
+    the HTTP-date form). None if missing or unreadable."""
+    try:
+        v = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
 class Shipper:
     """Batches lines and delivers them. `post` is injectable for tests; it
-    returns an HTTP status code or raises on a network error."""
+    returns an HTTP status code, or a (status, retry_after_seconds) pair, or
+    raises on a network error."""
 
-    def __init__(self, post: Callable[[bytes], int], offsets: OffsetStore,
+    def __init__(self, post: Callable[[bytes], object], offsets: OffsetStore,
                  batch_size: int = 100, sleep: Callable[[float], None] = time.sleep):
         self.post = post
         self.offsets = offsets
@@ -193,6 +209,7 @@ class Shipper:
         self.backoff = 0.0
         self.shipped = 0
         self.dropped = 0
+        self.throttled = 0
 
     def add(self, item: Item) -> None:
         self.buf.append(item)
@@ -209,18 +226,28 @@ class Shipper:
         batch = self.buf[: self.batch_size * 10]
         body = "\n".join(it.line for it in batch).encode()
         try:
-            status = self.post(body)
+            result = self.post(body)
         except Exception as e:  # noqa: BLE001 - network error: keep and retry
             print(f"agent: ingest unreachable ({type(e).__name__}); "
                   f"holding {len(self.buf)} lines, retrying", flush=True)
             self._fail()
+            return False
+        status, retry_after = result if isinstance(result, tuple) else (result, None)
+        if status == 429:
+            self.throttled += 1
+            if retry_after is None:
+                self._fail()
+            else:
+                self.backoff = min(MAX_RETRY_AFTER_SECONDS, max(0.5, retry_after))
+            print(f"agent: ingest limit reached (429); holding {len(self.buf)} lines, "
+                  f"retrying in {self.backoff:g}s", flush=True)
             return False
         if status in (401, 403):
             print(f"agent: ingest refused the API key ({status}); holding {len(self.buf)} lines. "
                   "Set LOGSCOPE_API_KEY to an active ingest key.", flush=True)
             self._fail()
             return False
-        if status >= 500 or status == 429:
+        if status >= 500:
             print(f"agent: ingest returned {status}; holding {len(self.buf)} lines, retrying", flush=True)
             self._fail()
             return False
@@ -311,8 +338,9 @@ def run(files: list[str], ingest_url: str, batch_size: int = 100, flush_every: f
           f"api key {'set' if 'Authorization' in headers else 'not set'})", flush=True)
     client = httpx.Client(timeout=5)
 
-    def post(body: bytes) -> int:
-        return client.post(ingest_url, content=body, headers=headers).status_code
+    def post(body: bytes) -> tuple[int, Optional[float]]:
+        resp = client.post(ingest_url, content=body, headers=headers)
+        return resp.status_code, parse_retry_after(resp.headers.get("Retry-After"))
 
     shipper = Shipper(post, offsets, batch_size=batch_size)
     last_flush = time.time()

@@ -84,6 +84,11 @@
   .pv-msg { white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; font-family:ui-monospace,monospace; font-size:12px; }
   .pv-f { color:var(--muted); font-family:ui-monospace,monospace; font-size:11px; word-break:break-all; }
   @media (max-width:820px){ .src-grid{grid-template-columns:1fr;} }
+  .spark { vertical-align:middle; } .spark rect { fill:var(--info); } .spark rect.z { fill:var(--border); }
+  .limform { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .limform input { width:110px; padding:5px 8px; }
+  .throttle { color:var(--warn); font-weight:600; }
+  @media (max-width:820px){ #u-table th:nth-child(2), #u-table td:nth-child(2) { display:none; } }
   @media (max-width:820px){ .storage-cards{grid-template-columns:repeat(2,1fr);} .cards{grid-template-columns:repeat(2,1fr);} .charts,.alerts-grid{grid-template-columns:1fr;}
     .ruleform{grid-template-columns:1fr 1fr;} .ruleform .wide,.ruleform .acts{grid-column:1 / -1;} }
 </style>
@@ -218,6 +223,22 @@
     <div class="tablewrap" style="max-height:300px">
       <table><thead><tr><th>Name</th><th>Scope</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead>
       <tbody id="k-rows"></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel" id="usage-panel">
+    <h2>Ingest usage and limits</h2>
+    <div class="storage-cards">
+      <div class="card"><div class="k">Lines today (UTC)</div><div class="v" id="u-today">–</div></div>
+      <div class="card"><div class="k">Last hour</div><div class="v" id="u-hour">–</div></div>
+      <div class="card"><div class="k">Batches throttled today</div><div class="v" id="u-thr">–</div></div>
+      <div class="card"><div class="k">Daily quotas reset in</div><div class="v" id="u-reset">–</div></div>
+    </div>
+    <div class="hint" id="u-hint">Who is sending how much. Give an ingest key a rate limit (lines per second, bursts of 10 seconds allowed) or a daily quota (lines per UTC day) so one noisy service cannot fill the disk. Over a limit the ingest API answers 429 with Retry-After; the agent keeps the lines and sends them later, so nothing is lost. The alerter warns at 80% and 100% of a quota.</div>
+    <div class="formerr" id="u-err"></div>
+    <div class="tablewrap" style="max-height:360px">
+      <table id="u-table"><thead><tr><th>Sender</th><th>Last 60 min</th><th>Today</th><th>Rate limit</th><th>Daily quota</th><th>Throttled</th><th></th></tr></thead>
+      <tbody id="u-rows"></tbody></table>
     </div>
   </div>
 
@@ -764,6 +785,66 @@ $("k-rows").addEventListener("click", async (ev) => {
 });
 $("signout").addEventListener("click", () => { saveToken(""); location.reload(); });
 
+// ---- ingest usage and limits ----
+let usageEditing = null;
+function spark(perMinute) {
+  const max = Math.max(1, ...perMinute), w = 2, gap = 1, h = 22;
+  return `<svg class="spark" width="${perMinute.length*(w+gap)}" height="${h}" role="img" aria-label="lines per minute, last hour">`
+    + perMinute.map((v, i) => { const bh = v ? Math.max(2, Math.round(v/max*h)) : 1;
+        return `<rect${v ? "" : ' class="z"'} x="${i*(w+gap)}" y="${h-bh}" width="${w}" height="${bh}"><title>${v.toLocaleString()} lines, ${perMinute.length-1-i} min ago</title></rect>`; }).join("")
+    + "</svg>";
+}
+function fmtN(n){ return n >= 1e6 ? (n/1e6).toFixed(n >= 1e7 ? 0 : 1)+"M" : n >= 1e4 ? Math.round(n/1e3)+"k" : n.toLocaleString(); }
+function fmtWait(s){ return s >= 3600 ? Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m" : Math.max(1, Math.round(s/60))+"m"; }
+async function loadUsage() {
+  if (usageEditing !== null) return;  // do not wipe a form being filled in
+  const r = await api("/api/usage");
+  if (!r.ok) { $("u-err").textContent = r.status === 503 ? "Usage unavailable: is Redis up?" : ""; return; }
+  $("u-err").textContent = "";
+  const u = await r.json();
+  $("u-today").textContent = fmtN(u.totalToday); $("u-hour").textContent = fmtN(u.lastHour);
+  $("u-thr").textContent = u.throttledToday.toLocaleString(); $("u-thr").className = "v" + (u.throttledToday ? " throttle" : "");
+  $("u-reset").textContent = fmtWait(u.resetsInSeconds);
+  const canEdit = authState.adminTokenSet;
+  $("u-rows").innerHTML = u.senders.map(x => {
+    const pct = x.quotaUsedPct;
+    const today = x.dailyQuota
+      ? `<span class="meter${pct >= 80 ? " hot" : ""}" title="${pct}% of quota"><i style="width:${Math.min(100, pct)}%"></i></span>${fmtN(x.today)} <span class="muted">/ ${fmtN(x.dailyQuota)}</span>`
+      : fmtN(x.today);
+    const edit = x.keyId === null
+      ? `<span class="muted" title="Set OPEN_INGEST_RATE_LIMIT and OPEN_INGEST_DAILY_QUOTA, or create an ingest key">env</span>`
+      : (x.active && canEdit ? `<button class="small" data-limits="${x.keyId}" data-rate="${x.rateLimit}" data-quota="${x.dailyQuota}">Set limits</button>` : "");
+    return `<tr${x.active ? "" : ' class="muted"'} data-row="${x.keyId ?? ""}">
+      <td><b>${esc(x.name)}</b>${x.active ? "" : (x.keyId === null ? " (ingest needs a key now)" : " (revoked)")}</td>
+      <td>${spark(x.perMinute)}</td>
+      <td>${today}</td>
+      <td>${x.rateLimit ? x.rateLimit.toLocaleString()+"/s" : '<span class="muted">none</span>'}</td>
+      <td>${x.dailyQuota ? x.dailyQuota.toLocaleString() : '<span class="muted">none</span>'}</td>
+      <td>${x.throttledToday ? `<span class="throttle">${x.throttledToday.toLocaleString()}</span>` : "0"}</td>
+      <td>${edit}</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted" style="padding:16px;text-align:center">No logs received today.</td></tr>`;
+}
+$("u-rows").addEventListener("click", async (ev) => {
+  const b = ev.target;
+  if (b.dataset.limits) {
+    usageEditing = +b.dataset.limits;
+    b.parentElement.innerHTML = `<form class="limform" data-key="${b.dataset.limits}">
+      <input type="number" min="0" step="1" name="rate" placeholder="lines/s" value="${+b.dataset.rate || ""}" aria-label="Rate limit, lines per second" />
+      <input type="number" min="0" step="1" name="quota" placeholder="lines/day" value="${+b.dataset.quota || ""}" aria-label="Daily quota, lines per day" />
+      <button class="small primary" type="submit">Save</button><button class="small" type="button" data-cancel="1">Cancel</button></form>`;
+    return;
+  }
+  if (b.dataset.cancel) { usageEditing = null; loadUsage(); }
+});
+$("u-rows").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); const f = ev.target; $("u-err").textContent = "";
+  const num = v => v.trim() === "" ? null : parseInt(v, 10);
+  const r = await adminFetch(`/api/keys/${f.dataset.key}/limits`, { method:"PUT",
+    body: JSON.stringify({ rate_limit: num(f.rate.value), daily_quota: num(f.quota.value) }) });
+  if (!r.ok) { $("u-err").textContent = errText(await r.json().catch(()=>null)); return; }
+  usageEditing = null; loadUsage();
+});
+
 // ---- add a log source: preview parsing ----
 const EXAMPLES = {
   nginx: `203.0.113.9 - - [16/Dec/2026:12:00:01 +0000] "GET /api/orders HTTP/1.1" 200 512 "-" "Mozilla/5.0"
@@ -836,11 +917,12 @@ function refresh(){ loadStats(); loadLogs(); }
 volChart = mkChart($("volume"), "#4f8cff");
 errChart = mkChart($("errrate"), "#ff5c5c");
 ["q","service","level","range"].forEach(id => $(id).addEventListener("input", () => { saveHash(); refresh(); }));
-loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys).then(srcHowTo);
+loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys).then(srcHowTo).then(loadUsage);
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
 setInterval(loadLogs, 5000);
 setInterval(loadStorage, 30000);
+setInterval(loadUsage, 10000);
 setInterval(() => loadAuth().then(loadKeys), 15000);
 </script>
 </body>

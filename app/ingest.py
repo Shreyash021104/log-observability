@@ -5,7 +5,12 @@ buffer, not the database, takes the burst.
 
 API keys: the list of active ingest keys is read from Postgres into memory and
 refreshed every few seconds (KeyCache), so checking a key costs no database
-round trip on the hot path."""
+round trip on the hot path.
+
+Limits: after a batch is parsed, its line count is checked against the
+sender's rate limit and daily quota in Redis (app/limits.py). Over a limit the
+whole batch is refused with 429 and Retry-After, before anything is stored, so
+the agent keeps the lines and retries later."""
 from __future__ import annotations
 
 import json
@@ -18,21 +23,24 @@ from .bus import Bus
 from .config import cfg
 from .db import Store
 from .keys import KeyCache, extract
+from .limits import Limiter, Limits, sender_for_key
 from .model import LogLine
 from .parsers import FORMATS, parse_lines
 
 _bus: Bus | None = None
 _store: Store | None = None
 _keys: KeyCache | None = None
+_limiter: Limiter | None = None
 # Read once at import; tests override it directly.
 REQUIRE_KEY = cfg.require_ingest_key
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _bus, _store, _keys
+    global _bus, _store, _keys, _limiter
     _bus = Bus(cfg.redis_url, cfg.stream_key, cfg.consumer_group)
     _bus.ensure_group()
+    _limiter = Limiter(_bus.r)
     _store = Store(cfg.database_url)
     _keys = KeyCache(_store.active_key_hashes, ttl_seconds=cfg.key_cache_seconds,
                      on_used=_store.touch_keys)
@@ -46,22 +54,44 @@ def _deny(status: int, msg: str) -> Response:
                     headers={"WWW-Authenticate": "Bearer"} if status == 401 else None)
 
 
-async def _auth_error(authorization: str, x_api_key: str) -> Response | None:
-    """None if the request may ingest, else the error response to send."""
+async def _authorize(authorization: str, x_api_key: str) -> tuple[Response | None, str, Limits]:
+    """(error response or None, sender, sender's limits)."""
     assert _keys is not None
     await run_in_threadpool(_keys.refresh)
+    open_limits = Limits(cfg.open_rate_limit, cfg.open_daily_quota)
     if not _keys.ready:
         # We cannot tell whether keys are required. Fail closed with 503: the
         # agent keeps the batch and retries, so nothing is lost.
-        return _deny(503, "api key list unavailable (is Postgres up?); retry")
+        return _deny(503, "api key list unavailable (is Postgres up?); retry"), "", open_limits
     if not (REQUIRE_KEY or _keys.has_keys("ingest")):
-        return None  # no ingest keys yet: open, as before
+        return None, sender_for_key(None), open_limits  # no ingest keys yet: open
     key = extract(authorization, x_api_key)
     if not key:
-        return _deny(401, "ingest API key required (Authorization: Bearer <key> or X-API-Key)")
-    if not _keys.check("ingest", key):
-        return _deny(401, "invalid or revoked ingest API key")
-    return None
+        return (_deny(401, "ingest API key required (Authorization: Bearer <key> or X-API-Key)"),
+                "", open_limits)
+    key_id = _keys.lookup("ingest", key)
+    if key_id is None:
+        return _deny(401, "invalid or revoked ingest API key"), "", open_limits
+    return None, sender_for_key(key_id), Limits(*_keys.limits_for(key_id))
+
+
+async def _admit(sender: str, limits: Limits, lines: int) -> Response | None:
+    """Count the batch against the sender's limits; the 429 to send if over."""
+    assert _limiter is not None
+    try:
+        d = await run_in_threadpool(_limiter.check, sender, lines, limits)
+    except Exception as e:  # noqa: BLE001 - Redis trouble: the agent retries 503
+        return _deny(503, f"limit check unavailable ({type(e).__name__}); retry")
+    if d.allowed:
+        return None
+    if d.reason == "quota":
+        msg = (f"daily quota of {limits.daily_quota} lines reached ({d.used_today} used today); "
+               f"resets at 00:00 UTC")
+    else:
+        msg = f"rate limit of {limits.rate} lines/second exceeded; slow down"
+    return Response(json.dumps({"detail": msg, "reason": d.reason, "retryAfter": d.retry_after}),
+                    status_code=429, media_type="application/json",
+                    headers={"Retry-After": str(d.retry_after)})
 
 
 app = FastAPI(title="logpipe-ingest", lifespan=lifespan)
@@ -124,7 +154,7 @@ def _parse_raw(body: bytes, fmt: str, service: str, multiline: bool) -> list[Log
 async def ingest(request: Request, authorization: str = Header(default=""),
                  x_api_key: str = Header(default=""), format: str = "", service: str = "",
                  multiline: bool = True):
-    denied = await _auth_error(authorization, x_api_key)
+    denied, sender, limits = await _authorize(authorization, x_api_key)
     if denied is not None:
         return denied
     body = await request.body()
@@ -137,6 +167,9 @@ async def ingest(request: Request, authorization: str = Header(default=""),
                             status_code=413, media_type="application/json")
         svc = (service or "unknown").strip()[:200] or "unknown"
         lines = await run_in_threadpool(_parse_raw, body, format, svc, multiline)
+        over = await _admit(sender, limits, len(lines))
+        if over is not None:
+            return over
         assert _bus is not None
         if lines:
             _bus.publish_batch([l.to_json() for l in lines])
@@ -153,6 +186,9 @@ async def ingest(request: Request, authorization: str = Header(default=""),
             status_code=400,
             media_type="application/json",
         )
+    over = await _admit(sender, limits, len(lines))
+    if over is not None:
+        return over
     assert _bus is not None
     _bus.publish_batch([l.to_json() for l in lines])
     payload: dict = {"accepted": len(lines)}

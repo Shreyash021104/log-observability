@@ -42,6 +42,11 @@ class Config:
     # revoked key stops working within this many seconds.
     key_cache_seconds: float = float(os.getenv("KEY_CACHE_SECONDS", "5"))
 
+    # Limits for senders without a key, while ingest is open (no ingest keys
+    # yet). 0 means no limit. Per-key limits are set in the dashboard.
+    open_rate_limit: int = int(os.getenv("OPEN_INGEST_RATE_LIMIT", "0"))  # lines/second
+    open_daily_quota: int = int(os.getenv("OPEN_INGEST_DAILY_QUOTA", "0"))  # lines/UTC day
+
     # Retention: delete logs older than this many days (whole day partitions
     # are dropped). 0 keeps logs forever, which is the safe default for an
     # upgrade. A value saved from the dashboard's Storage panel wins over this.

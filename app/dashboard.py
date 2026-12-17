@@ -18,6 +18,7 @@ from . import keys as apikeys
 from .bus import Bus
 from .config import cfg
 from .db import Store
+from .limits import BURST_SECONDS, OPEN_SENDER, Limiter, seconds_until_reset, sender_for_key
 from .model import LEVELS
 from .parsers import FORMATS, parse_record_with_format, split_records
 
@@ -27,14 +28,16 @@ CHART_JS = Path(__file__).parent / "static" / "chart.umd.min.js"
 _store: Store | None = None
 _bus: Bus | None = None
 _keys: apikeys.KeyCache | None = None
+_limiter: Limiter | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _store, _bus, _keys
+    global _store, _bus, _keys, _limiter
     _store = Store(cfg.database_url)
     _store.migrate()
     _bus = Bus(cfg.redis_url, cfg.stream_key, cfg.consumer_group)
+    _limiter = Limiter(_bus.r)
     _keys = apikeys.KeyCache(_store.active_key_hashes, ttl_seconds=cfg.key_cache_seconds,
                              on_used=_store.touch_keys)
     yield
@@ -579,4 +582,80 @@ async def revoke_key(key_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="key not found")
     await run_in_threadpool(_auth_view)
+    return row
+
+
+# ---- ingest usage and limits ---------------------------------------------
+
+MAX_RATE_LIMIT = 1_000_000          # lines per second
+MAX_DAILY_QUOTA = 1_000_000_000_000  # lines per day
+
+
+class LimitsIn(BaseModel):
+    """Per-key limits. null or 0 removes a limit."""
+    rate_limit: Optional[int] = Field(default=None, ge=0, le=MAX_RATE_LIMIT)
+    daily_quota: Optional[int] = Field(default=None, ge=0, le=MAX_DAILY_QUOTA)
+
+
+def _usage_view() -> dict:
+    """Who is sending how much: one row per ingest key (active, or revoked but
+    sent today) plus "no key" while ingest is open or keyless lines arrived
+    today. Names only, never key prefixes, since read keys can see this."""
+    assert _store is not None and _limiter is not None and _keys is not None
+    _keys.refresh()
+    ingest_keys = [k for k in _store.list_keys() if k["scope"] == "ingest"]
+    senders = [sender_for_key(k["id"]) for k in ingest_keys] + [OPEN_SENDER]
+    usage = _limiter.usage(senders)
+    open_now = not (cfg.require_ingest_key or _keys.has_keys("ingest"))
+    rows = []
+    for k in ingest_keys:
+        u = usage[sender_for_key(k["id"])]
+        if not k["active"] and not (u["today"] or u["throttledToday"]):
+            continue
+        rows.append({"sender": sender_for_key(k["id"]), "keyId": k["id"], "name": k["name"],
+                     "active": k["active"], "rateLimit": k["rate_limit"] or 0,
+                     "dailyQuota": k["daily_quota"] or 0, **u})
+    u = usage[OPEN_SENDER]
+    if open_now or u["today"] or u["throttledToday"]:
+        rows.append({"sender": OPEN_SENDER, "keyId": None, "name": "No key (open ingest)",
+                     "active": open_now, "rateLimit": cfg.open_rate_limit,
+                     "dailyQuota": cfg.open_daily_quota, **u})
+    for r in rows:
+        r["quotaUsedPct"] = round(100 * r["today"] / r["dailyQuota"], 1) if r["dailyQuota"] else None
+    return {
+        "senders": rows,
+        "totalToday": sum(r["today"] for r in rows),
+        "lastHour": sum(sum(r["perMinute"]) for r in rows),
+        "throttledToday": sum(r["throttledToday"] for r in rows),
+        "resetsInSeconds": seconds_until_reset(datetime.now(timezone.utc).timestamp()),
+        "burstSeconds": BURST_SECONDS,
+    }
+
+
+@app.get("/api/usage", dependencies=Read)
+async def ingest_usage():
+    """Lines sent today and per minute for the last hour, per sender, with
+    each sender's limits and how often it was throttled today."""
+    try:
+        return await run_in_threadpool(_usage_view)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - Redis down: say so, do not 500 the page
+        raise HTTPException(status_code=503, detail=f"usage unavailable ({type(e).__name__})")
+
+
+@app.put("/api/keys/{key_id}/limits", dependencies=[Depends(require_key_admin)])
+async def set_key_limits(key_id: int, body: LimitsIn):
+    """Set an ingest key's rate limit (lines/second) and daily quota (lines
+    per UTC day). The ingest API applies it within KEY_CACHE_SECONDS."""
+    assert _store is not None
+    key = next((k for k in _store.list_keys() if k["id"] == key_id), None)
+    if key is None:
+        raise HTTPException(status_code=404, detail="key not found")
+    if key["scope"] != "ingest":
+        raise HTTPException(status_code=422, detail="limits apply to ingest keys only")
+    if not key["active"]:
+        raise HTTPException(status_code=409, detail="key is revoked")
+    row = _store.set_key_limits(key_id, body.rate_limit or None, body.daily_quota or None)
+    await run_in_threadpool(_auth_view)  # refresh this process's cache now
     return row

@@ -17,7 +17,9 @@ Written 2026-12-16 by Claude acting as the LogScope leadership team. Every fact 
 - Turn any search into an alert rule (threshold, window, cooldown stored in Postgres, Slack or Discord webhook).
 - Click a log: all its fields, 25 lines around it, the whole request across services (trace view), shareable link.
 - Per-agent ingest keys and read keys, stored as SHA-256 hashes, revocable.
-- 151 automated tests against real Postgres and Redis.
+- Live tail in the browser and in the terminal (`python -m app tail --level error`), with every search filter, over Server-Sent Events. Above 500 matching lines a second it shows the newest 500 and says how many it skipped. One open tail polls Postgres once a second: measured 1.4 to 3.5 ms per poll with a filter, about 13 ms with no filter, on a database of 200,000 lines (2026-12-18).
+- Per-key ingest rate limits and daily quotas, 429 with Retry-After, and a usage panel.
+- 180 automated tests against real Postgres and Redis.
 - Limits: logs only (no metrics, no traces backend), a single indexer process, no TLS of its own, no throughput benchmark of the whole pipeline yet, one format per agent process, no custom parse patterns.
 
 **Add one thing only you know:** why you built this, what broke while building it, or what you learned. (Example prompts: the moment `XLEN` kept growing and you realised buffer depth means `XPENDING`; why you chose Postgres over Elasticsearch.)

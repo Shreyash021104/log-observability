@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-18
+
+### Added
+- **Live tail.** A **▶ Live** button in the log explorer streams new logs that
+  match the current search (words, service, level, field chips, trace) about a
+  second after they are indexed. Pause and resume without losing lines (up to
+  5,000 held), a lines-per-second readout, `live=1` in shareable links.
+- `GET /api/tail` (read-key protected): Server-Sent Events with `hello`,
+  `logs` (with a resumable `cursor`), `skipped`, `error` and `end`. Above 500
+  matching lines a second it sends the newest 500 and reports how many it
+  skipped. `after=<cursor>` resumes with no gap and no repeats. At most 20 open
+  tails per dashboard process; a stream ends after an hour.
+- `python -m app tail`: the same stream in a terminal, with `--service`,
+  `--level`, `--field`, `--exclude`, `--trace`, `--lines`, `--json`, and
+  automatic reconnect from the last cursor.
+- Container image workflow: builds the image on pull requests and publishes
+  `ghcr.io/shreyash021104/log-observability` when a `v*.*.*` tag is pushed.
+
+### Fixed
+- The agent accepts the HTTP-date form of `Retry-After`, not only seconds
+  (#21, thanks @Brilliancoder).
+
 ## [1.6.0] - 2026-12-17
 
 ### Added

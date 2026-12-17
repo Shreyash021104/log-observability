@@ -3,15 +3,17 @@ readout, and a full-text log explorer. The HTML is a single embedded page; these
 JSON endpoints back it."""
 from __future__ import annotations
 
+import asyncio
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from . import keys as apikeys
@@ -21,6 +23,7 @@ from .db import Store
 from .limits import BURST_SECONDS, OPEN_SENDER, Limiter, seconds_until_reset, sender_for_key
 from .model import LEVELS
 from .parsers import FORMATS, parse_record_with_format, split_records
+from .tail import Tailer, sse
 
 PAGE = (Path(__file__).parent / "page.html").read_text()
 CHART_JS = Path(__file__).parent / "static" / "chart.umd.min.js"
@@ -222,6 +225,87 @@ async def get_trace(trace_id: str, limit: int = 1000):
 async def services():
     assert _store is not None
     return JSONResponse(_store.services())
+
+
+# ---- live tail -----------------------------------------------------------
+# Server-Sent Events over plain HTTP, not a WebSocket: it passes through
+# ordinary reverse proxies, and the browser can send the read key in a header.
+
+TAIL_POLL_SECONDS = 1.0
+TAIL_KEEPALIVE_SECONDS = 15.0
+TAIL_MAX_SECONDS = 3600          # a stream ends after an hour; clients resume with `after`
+TAIL_MAX_STREAMS = 20            # open tails per dashboard process
+_tails_open = 0
+
+
+@app.get("/api/tail", dependencies=Read)
+async def tail(request: Request, q: str = "", service: str = "", level: str = "", trace: str = "",
+               field: list[str] = Query(default=[]), exclude: list[str] = Query(default=[]),
+               backlog: int = 50, after: Optional[int] = None, max_seconds: float = TAIL_MAX_SECONDS):
+    """Follow new logs matching the explorer filters as they are indexed.
+
+    Events: `hello` (cursor and filters), `logs` ({cursor, logs: [...]}, oldest
+    first), `skipped` ({cursor, count}) when more matched than can be shown,
+    and `end` when the stream reaches its time limit. Pass the last cursor as
+    `after` to resume with no gap and no repeats."""
+    assert _store is not None
+    if level and level not in LEVELS:
+        raise HTTPException(status_code=422, detail=f"level must be one of {', '.join(LEVELS)}")
+    if len(q) > 500:
+        raise HTTPException(status_code=422, detail="search too long")
+    if after is not None and after < 0:
+        raise HTTPException(status_code=422, detail="after must be a log id (0 or more)")
+    filters = {
+        "query": q.strip(), "service": service, "level": level, "trace_id": _check_trace(trace),
+        "fields": parse_field_filters(field), "exclude": parse_field_filters(exclude, "exclude"),
+    }
+    if _tails_open >= TAIL_MAX_STREAMS:
+        raise HTTPException(status_code=429, detail=f"too many live tails open (max {TAIL_MAX_STREAMS})",
+                            headers={"Retry-After": "10"})
+    tailer = Tailer(_store, filters)
+    try:
+        first = await run_in_threadpool(tailer.start, backlog, after)
+    except Exception as e:  # noqa: BLE001
+        raise _bad_query(e)
+    limit = max(0.0, min(max_seconds, TAIL_MAX_SECONDS))
+
+    async def events():
+        global _tails_open
+        _tails_open += 1   # counted while the stream runs, so a stream that never starts never leaks a slot
+        try:
+            started = last_sent = time.monotonic()
+            yield sse("hello", {"cursor": tailer.cursor, "pollSeconds": TAIL_POLL_SECONDS,
+                                "maxPerSecond": tailer.max_per_poll})
+            if first:
+                yield sse("logs", {"cursor": tailer.cursor, "logs": first, "backlog": True})
+            while time.monotonic() - started < limit:
+                await asyncio.sleep(TAIL_POLL_SECONDS)
+                if await request.is_disconnected():
+                    return
+                try:
+                    rows, skipped = await run_in_threadpool(tailer.poll)
+                except Exception as e:  # noqa: BLE001 - e.g. Postgres restarting; keep the stream
+                    yield sse("error", {"detail": str(e)[:200]})
+                    continue
+                if skipped:
+                    yield sse("skipped", {"cursor": tailer.cursor, "count": skipped,
+                                          "approx": tailer.last_skip_approx})
+                if rows:
+                    yield sse("logs", {"cursor": tailer.cursor, "logs": rows})
+                if rows or skipped:
+                    last_sent = time.monotonic()
+                elif time.monotonic() - last_sent >= TAIL_KEEPALIVE_SECONDS:
+                    yield ": keepalive\n\n"
+                    last_sent = time.monotonic()
+            yield sse("end", {"cursor": tailer.cursor, "reason": "time limit", "sent": tailer.sent,
+                              "skipped": tailer.skipped})
+        finally:
+            _tails_open -= 1
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",     # nginx: send each event right away
+    })
 
 
 # ---- log sources: preview how lines will be parsed ---------------------

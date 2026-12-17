@@ -8,6 +8,8 @@
     python -m app agent [--format F] [--service NAME] [--no-multiline] [files...]
                                # tail files -> ingest API. F: auto (default), json,
                                # docker, logfmt, nginx, syslog, text
+    python -m app tail [words] [-s SERVICE] [-l LEVEL] [-f K=V] [--json]
+                               # follow new logs live in the terminal
 """
 from __future__ import annotations
 
@@ -53,6 +55,14 @@ def main() -> None:
             sys.exit(2)
         run(opts["files"], cfg.ingest_url, fmt=opts["fmt"], service=opts["service"],
             multiline=opts["multiline"])
+    elif cmd == "tail":
+        from .tail import parse_tail_args, run_tail
+        try:
+            opts = parse_tail_args(sys.argv[2:])
+        except ValueError as e:
+            print(e if str(e).startswith("usage") else f"tail: {e}")
+            sys.exit(0 if str(e).startswith("usage") else 2)
+        sys.exit(run_tail(opts))
     else:
         print(f"unknown command: {cmd}")
         print(__doc__)

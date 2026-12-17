@@ -734,3 +734,38 @@ class Store:
         with self.pool.connection() as conn:
             cur = conn.execute("SELECT DISTINCT service FROM logs ORDER BY service")
             return [r[0] for r in cur.fetchall()]
+
+    # ---- live tail ----------------------------------------------------------
+
+    def max_log_id(self) -> int:
+        """The newest log id. Ids come from one sequence and grow with insert
+        order, so a tail can follow new logs by id whatever their timestamp."""
+        with self.pool.connection() as conn:
+            return conn.execute("SELECT coalesce(max(id), 0) FROM logs").fetchone()[0]
+
+    def logs_after(
+        self,
+        after_id: int,
+        query: str = "",
+        service: str = "",
+        level: str = "",
+        trace_id: str = "",
+        fields: Optional[dict] = None,
+        exclude: Optional[dict] = None,
+        limit: int = 5000,
+        skip_ids: Optional[list[int]] = None,
+    ) -> list[dict]:
+        """Logs inserted after `after_id` that match the explorer filters, in
+        insert order. Not limited by timestamp: a line that arrives late (an
+        agent catching up after an outage) is still new to someone tailing."""
+        where, args = _where(query, service, level, trace_id, fields, exclude)
+        limit = max(1, min(limit, 10000))
+        skip = "AND id <> ALL(%s)" if skip_ids else ""
+        sql = " ".join([
+            f"SELECT {LOG_COLUMNS} FROM logs WHERE id > %s {skip}",
+            *where,
+            "ORDER BY id LIMIT %s",
+        ])
+        params = [after_id, *([list(skip_ids)] if skip_ids else []), *args, limit]
+        with self.pool.connection() as conn:
+            return [_log_row(r) for r in conn.execute(sql, params).fetchall()]

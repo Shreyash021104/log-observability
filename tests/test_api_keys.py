@@ -173,7 +173,7 @@ def test_revoke(client):
 # ---- read keys lock the read endpoints ----------------------------------
 
 READ_PATHS = ["/api/search?range=1h", "/api/stats", "/api/services", "/api/alerts/rules",
-              "/api/alerts/events", "/api/storage"]
+              "/api/alerts/events", "/api/storage", "/api/tail?max_seconds=0&backlog=0"]
 
 
 def test_reads_open_until_first_read_key_then_locked(client):

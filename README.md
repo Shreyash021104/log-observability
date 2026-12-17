@@ -1,8 +1,8 @@
 # LogScope
 
 Self-hosted logs and alerts on just Postgres and Redis: ship any log file
-(JSON, Docker, nginx, syslog or plain text), search it, turn any search into an
-alert, cap what each sender may send, and keep disk use bounded with
+(JSON, Docker, nginx, syslog or plain text), search it, watch it live in the
+browser or your terminal, turn any search into an alert, cap what each sender may send, and keep disk use bounded with
 day-by-day retention.
 
 ## Quick start (one command, no API keys)
@@ -85,6 +85,50 @@ Parsing cost, measured on one core of a 2.3 GHz Xeon (Python 3.13): about
 Limits worth knowing: only one format per agent process (run a second agent
 for a second kind of file), no custom regex patterns yet, and syslog lines
 carry no year, so the current year is assumed.
+
+## Watch logs live (live tail)
+
+Press **▶ Live** in the log explorer and new logs that match the current search
+stream in as they are indexed, newest on top, about a second after they are
+written. Every filter works while live: search words, service, level, field
+chips and trace. Change a filter and the stream follows the new search.
+
+<p align="center">
+  <img src="docs/live-tail.png" alt="The log explorer in live mode, showing only error logs from every service streaming in, with a Live status bar, the rate in lines per second and a Pause button" width="100%" />
+  <br>
+  <em>Live tail of errors from all five demo services (a real screenshot of <code>docker compose up</code>).</em>
+</p>
+
+- **Pause** stops the table moving so you can read; new lines wait (up to
+  5,000) and appear when you resume. Click any line to open its details.
+- `live=1` is part of the page link, so **Copy link** shares a live view.
+- When more than 500 lines a second match, LogScope shows the newest 500 each
+  second and says how many it skipped, instead of falling behind. Narrow the
+  search to see every line. (CloudWatch Live Tail samples above 500 events a
+  second; Datadog Live Tail samples too.)
+- If the connection drops, the page reconnects and carries on from the last
+  line it saw, so nothing is shown twice or missed.
+
+The same stream works from a terminal, like `tail -f` across all your services:
+
+```bash
+python -m app tail --level error              # every new error, from every service
+python -m app tail timeout -s checkout -f region=eu
+python -m app tail --json | jq .message       # one JSON object per line
+LOGSCOPE_READ_KEY=lsk_... python -m app tail --url https://logs.example.com
+```
+
+Under the hood it is one endpoint, `GET /api/tail`, which takes the same
+filters as `/api/search` and answers with
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+`hello`, then `logs` batches carrying a `cursor`, `skipped` when lines were
+left out, and `end` after an hour (pass `after=<cursor>` to resume with no gap).
+It is plain HTTP, so it passes through ordinary reverse proxies (it sends
+`X-Accel-Buffering: no` for nginx) and the read key goes in a normal header.
+Grafana's live tailing uses WebSockets, and its docs note that "Reverse proxies
+often block these connections"
+([docs](https://grafana.com/docs/grafana/v13.3/datasources/loki/troubleshooting/)).
+Each dashboard process serves at most 20 open tails.
 
 ## Alert on any search
 
@@ -333,6 +377,7 @@ Postgres and want to read the whole system in an afternoon.
 | Query | Web-search syntax (`"exact phrase" -exclude`) | LogQL | Query builder, ClickHouse SQL | SQL, PromQL |
 | Ingest auth | Built-in per-agent ingest keys, revocable | None built in: "You must run an authenticating reverse proxy" ([docs](https://grafana.com/docs/loki/v3.6.x/operations/authentication/)) | Ingestion keys in Cloud and Self-Hosted Enterprise; Community Edition "does not need them" ([docs](https://signoz.io/docs/ingestion/signoz-cloud/keys/)) | Org-level ingestion tokens, ingest-only, can be disabled ([docs](https://openobserve.ai/docs/user-guide/account-administration/identity-and-access-management/ingestion-tokens/)) |
 | Per-sender ingest limits | Per-key lines/second and lines/day, set in the UI, 429 + Retry-After | Per-tenant `ingestion_rate_mb` / `ingestion_burst_size_mb`, 429 `rate_limited` ([docs](https://grafana.com/docs/loki/latest/operations/request-validation-rate-limits/)) | Not checked | Not checked |
+| Live tail | Yes, in the browser and `python -m app tail`, with all explorer filters, pause, and a shown skip count above 500 lines/s | Yes, the **Live** button in Explore, over WebSockets ([docs](https://grafana.com/docs/grafana/latest/datasources/loki/query-editor/)) | Not checked | Not checked |
 | Alert on a log search | Yes, from any search ([above](#alert-on-any-search)) | Ruler with LogQL rules ([docs](https://grafana.com/docs/loki/latest/alert/)) | Log-based alerts ([docs](https://signoz.io/docs/alerts-management/log-based-alerts)) | Scheduled alerts ([docs](https://openobserve.ai/docs/user-guide/analytics/alerts/scheduled-alerts/)) |
 | Retention default | Forever; 7 days in compose | Forever unless enabled ([docs](https://grafana.com/docs/loki/latest/operations/storage/retention/)) | Configurable | 3650 days ([docs](https://openobserve.ai/docs/administration/configuration/environment-variables/)) |
 | Metrics and traces | No (logs only) | Via Grafana stack | Yes | Yes |
@@ -494,6 +539,7 @@ python -m app indexer       # stream → Postgres  python -m app alerter
 python -m app sample api 6 0.04   # a fake service: 6 logs/s, 4% errors
 python -m app agent               # tail logs/*.log → ingest
 python -m app agent --format nginx --service web /var/log/nginx/access.log
+python -m app tail --level error  # follow new logs live in the terminal
 ```
 
 ## What I'd change at 10× scale

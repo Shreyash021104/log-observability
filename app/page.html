@@ -84,6 +84,15 @@
   .pv-msg { white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; font-family:ui-monospace,monospace; font-size:12px; }
   .pv-f { color:var(--muted); font-family:ui-monospace,monospace; font-size:11px; word-break:break-all; }
   @media (max-width:820px){ .src-grid{grid-template-columns:1fr;} }
+  button.live-on { border-color:var(--accent); color:var(--accent); }
+  .livebar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; font-size:12.5px; color:var(--muted); margin:-4px 0 10px; }
+  .livebar[hidden] { display:none; } .livebar b { color:var(--fg); font-weight:600; }
+  .pulse { width:8px; height:8px; border-radius:50%; background:var(--accent); box-shadow:0 0 8px var(--accent); animation:pulse 1.2s ease-in-out infinite; }
+  .pulse.paused { background:var(--warn); box-shadow:none; animation:none; } .pulse.down { background:var(--error); box-shadow:none; animation:none; }
+  @keyframes pulse { 50% { opacity:.35; } }
+  #rows tr.fresh td { animation:fresh 1.5s ease-out; }
+  @keyframes fresh { from { background:rgba(110,231,183,.18); } to { background:transparent; } }
+  @media (prefers-reduced-motion: reduce) { .pulse, #rows tr.fresh td { animation:none; } }
   .spark { vertical-align:middle; } .spark rect { fill:var(--info); } .spark rect.z { fill:var(--border); }
   .limform { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .limform input { width:110px; padding:5px 8px; }
@@ -125,10 +134,15 @@
       <input type="text" id="q" placeholder="Full-text search (e.g. timeout, payment declined)" />
       <select id="service"><option value="">all services</option></select>
       <select id="level"><option value="">all levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select>
+      <button id="live" title="Follow new logs matching this search as they arrive (like tail -f)">▶ Live</button>
       <button id="alert-from-search" title="Create an alert rule that fires when this search gets too many hits">Alert on this search</button>
       <button id="copy-link" title="Copy a link to this exact search (and the open log, if any)">Copy link</button>
     </div>
     <div class="chips" id="chips"></div>
+    <div class="livebar" id="live-bar" hidden aria-live="polite">
+      <span class="pulse" id="live-dot"></span><span id="live-text">Connecting…</span>
+      <button class="small" id="live-pause" title="Stop adding rows so you can read; new lines wait until you resume">Pause</button>
+    </div>
     <div class="hint" style="margin-top:-6px">Click a log to see all its fields, the lines around it, and every log from the same request (trace).</div>
     <div class="tablewrap">
       <table><thead><tr><th>Time</th><th>Service</th><th>Level</th><th>Message</th><th>Trace</th></tr></thead>
@@ -405,16 +419,126 @@ function addFilter(kind, k, v) {
 function filtersChanged() { renderChips(); saveHash(); loadLogs(); }
 
 async function loadLogs() {
+  if (live) { if (live.key !== liveKey()) startLive(); return; }   // filters changed while live: follow the new search
   const p = searchParams(); p.set("limit", "150");
   const rows = await apiJson("/api/search?"+p, []);
+  if (live) return;
+  renderRows(rows);
+}
+function renderRows(rows, fresh = 0, empty = "No matching logs") {
   lastRows = rows;
-  $("rows").innerHTML = rows.map((x, i) => `<tr data-i="${i}"${openLog && openLog.id === x.id ? ' class="sel"' : ""}>
+  $("rows").innerHTML = rows.map((x, i) => `<tr data-i="${i}"${openLog && openLog.id === x.id ? ' class="sel"' : (i < fresh ? ' class="fresh"' : "")}>
     <td class="ts">${new Date(x.time).toLocaleTimeString()}</td>
     <td class="svc">${esc(x.service)}</td>
     <td><span class="lvl ${esc(x.level)}">${esc(x.level)}</span></td>
     <td class="msg">${esc(x.message)}</td>
-    <td class="tid">${esc(x.trace_id||"")}</td></tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted);padding:20px;text-align:center">No matching logs</td></tr>`;
+    <td class="tid">${esc(x.trace_id||"")}</td></tr>`).join("") || `<tr><td colspan="5" style="color:var(--muted);padding:20px;text-align:center">${esc(empty)}</td></tr>`;
 }
+
+// ---- live tail: follow new logs for the current search (Server-Sent Events) ----
+// fetch() streaming rather than EventSource, so the saved read key goes in a
+// header like every other request. On a dropped connection it resumes from the
+// last cursor, so no line is lost or shown twice.
+const LIVE_MAX_ROWS = 1000, LIVE_MAX_BUFFER = 5000;
+let live = null;
+function liveParams(s) {
+  const p = searchParams(); p.delete("range");
+  if (s.cursor != null) p.set("after", s.cursor); else p.set("backlog", "100");
+  return p;
+}
+function liveKey() { const p = searchParams(); p.delete("range"); return p.toString(); }
+function startLive() {
+  if (live) live.ctrl.abort();
+  live = { key:liveKey(), ctrl:new AbortController(), cursor:null, paused:false, buffer:[], rows:[], shown:0, skipped:0, overflow:0, hist:[], retry:0, state:"connecting", note:"" };
+  $("live").classList.add("live-on"); $("live").textContent = "■ Stop live";
+  $("range").disabled = true; $("live-bar").hidden = false; $("live-pause").textContent = "Pause";
+  renderRows([], 0, "Waiting for new logs that match this search…");
+  saveHash(); updateLiveBar(live); connectLive(live);
+}
+function stopLive() {
+  if (!live) return;
+  live.ctrl.abort(); live = null;
+  $("live").classList.remove("live-on"); $("live").textContent = "▶ Live";
+  $("range").disabled = false; $("live-bar").hidden = true;
+  saveHash(); loadLogs();
+}
+async function connectLive(s) {
+  while (live === s) {
+    try {
+      const go = () => fetch("/api/tail?" + liveParams(s), { headers: { Accept:"text/event-stream", ...authHeaders() }, signal: s.ctrl.signal });
+      let r = await go();
+      if (r.status === 401) { await api("/api/services"); r = await go(); }
+      if (r.status === 400 || r.status === 422 || r.status === 401) {
+        const j = await r.json().catch(() => ({}));
+        s.state = "down"; s.note = "Live tail stopped: " + (j.detail || ("HTTP " + r.status)); updateLiveBar(s); return;
+      }
+      if (!r.ok) throw new Error(r.status === 429 ? "too many live tails open" : "HTTP " + r.status);
+      s.retry = 0; s.state = "live"; s.note = ""; updateLiveBar(s);
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream:true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) { onLiveEvent(s, buf.slice(0, i)); buf = buf.slice(i + 2); }
+      }
+    } catch (e) {
+      if (live !== s || e.name === "AbortError") return;
+      s.retry++; s.state = "down"; s.note = `Connection lost (${e.message || e}). Reconnecting…`; updateLiveBar(s);
+    }
+    if (live !== s) return;
+    await new Promise(res => setTimeout(res, s.retry ? Math.min(30000, 1000 * 2 ** Math.min(s.retry, 5)) : 200));
+  }
+}
+function onLiveEvent(s, chunk) {
+  let ev = "message", data = "";
+  for (const line of chunk.split("\n")) {
+    if (line.startsWith("event:")) ev = line.slice(6).trim();
+    else if (line.startsWith("data:")) data += line.slice(5).trim();
+  }
+  if (!data || live !== s) return;
+  const d = JSON.parse(data);
+  if (d.cursor != null) s.cursor = d.cursor;
+  if (ev === "logs") {
+    if (!d.backlog) s.hist.push([Date.now(), d.logs.length]);   // recent lines shown on start are not "per second"
+    if (s.paused) {
+      s.buffer.push(...d.logs);
+      if (s.buffer.length > LIVE_MAX_BUFFER) { s.overflow += s.buffer.length - LIVE_MAX_BUFFER; s.buffer = s.buffer.slice(-LIVE_MAX_BUFFER); }
+    } else addLiveRows(s, d.logs);
+  } else if (ev === "skipped") { s.skipped += d.count; }
+  else if (ev === "error") { s.note = "Database hiccup, still following: " + d.detail; }
+  else if (ev === "end") { s.note = ""; }   // the server's hourly limit: the loop reconnects from the cursor
+  updateLiveBar(s);
+}
+function addLiveRows(s, logs) {
+  if (!logs.length) return;
+  s.shown += logs.length;
+  s.rows = logs.slice().reverse().concat(s.rows).slice(0, LIVE_MAX_ROWS);   // newest first, like search results
+  renderRows(s.rows, Math.min(logs.length, 50));
+}
+function updateLiveBar(s) {
+  const now = Date.now(); s.hist = s.hist.filter(h => now - h[0] < 10000);
+  const rate = s.hist.reduce((a, h) => a + h[1], 0) / 10;
+  $("live-dot").className = "pulse" + (s.state === "down" ? " down" : s.paused ? " paused" : "");
+  const parts = [];
+  if (s.state === "connecting") parts.push("Connecting…");
+  else if (s.state === "live") parts.push(s.paused ? `<b>Paused</b>, ${s.buffer.length.toLocaleString()} new waiting` : `<b>Live</b>: ${rate < 10 ? rate.toFixed(1) : Math.round(rate)} lines/s`);
+  parts.push(`${s.shown.toLocaleString()} shown`);
+  if (s.skipped) parts.push(`<span class="throttle">${s.skipped.toLocaleString()} skipped (more than 500/s matched: narrow the search to see every line)</span>`);
+  if (s.overflow) parts.push(`<span class="throttle">${s.overflow.toLocaleString()} dropped while paused</span>`);
+  if (s.note) parts.push(esc(s.note));
+  $("live-text").innerHTML = parts.join(" · ");
+}
+$("live").addEventListener("click", () => live ? stopLive() : startLive());
+$("live-pause").addEventListener("click", () => {
+  if (!live) return;
+  live.paused = !live.paused;
+  $("live-pause").textContent = live.paused ? "Resume" : "Pause";
+  if (!live.paused) { const b = live.buffer; live.buffer = []; addLiveRows(live, b); }
+  updateLiveBar(live);
+});
+setInterval(() => { if (live) updateLiveBar(live); }, 1000);
 $("rows").addEventListener("click", (ev) => {
   const tr = ev.target.closest("tr[data-i]"); if (!tr) return;
   if (getSelection && String(getSelection()).length) return;   // let people select text
@@ -527,6 +651,7 @@ function saveHash() {
   for (const k of ["q","service","level"]) if (!p.get(k)) p.delete(k);
   if (p.get("range") === "15m") p.delete("range");
   if (openLog) p.set("log", openLog.id + "@" + openLog.time);
+  if (live) p.set("live", "1");
   const h = p.toString();
   history.replaceState(null, "", h ? "#" + h : location.pathname + location.search);
 }
@@ -546,6 +671,7 @@ function loadHash() {
   }
   applyingHash = false;
   renderChips();
+  if (p.get("live") === "1") { if (!live) startLive(); } else if (live) stopLive();
   const log = p.get("log");
   if (log) { const at = log.indexOf("@"); openLogById(at > 0 ? log.slice(0, at) : log, at > 0 ? log.slice(at+1) : ""); }
 }
@@ -920,7 +1046,7 @@ errChart = mkChart($("errrate"), "#ff5c5c");
 loadHash(); loadServices(); refresh(); loadAlertConfig(); loadRules(); loadEvents(); loadStorage(); loadAuth().then(loadKeys).then(srcHowTo).then(loadUsage);
 setInterval(()=>{ loadStats(); loadServices(); }, 3000);
 setInterval(()=>{ loadRules(); loadEvents(); }, 10000);
-setInterval(loadLogs, 5000);
+setInterval(() => { if (!live) loadLogs(); }, 5000);
 setInterval(loadStorage, 30000);
 setInterval(loadUsage, 10000);
 setInterval(() => loadAuth().then(loadKeys), 15000);

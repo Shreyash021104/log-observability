@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import signal
 import threading
 import time
@@ -185,13 +187,24 @@ def _tail(path: str, out: Queue, stop: threading.Event, offsets: OffsetStore,
 
 
 def parse_retry_after(value) -> Optional[float]:
-    """Seconds from a Retry-After header (the delay form; LogScope never sends
-    the HTTP-date form). None if missing or unreadable."""
+    """Seconds from a Retry-After header, in either form RFC 9110 allows:
+    delay-seconds, or an HTTP date (a proxy in front of LogScope might send
+    that one). None if missing or unreadable; a past date means retry now."""
     try:
         v = float(str(value).strip())
     except (TypeError, ValueError):
+        pass
+    else:
+        return v if v >= 0 else None
+    try:
+        when = parsedate_to_datetime(str(value).strip())
+    except (TypeError, ValueError):
         return None
-    return v if v >= 0 else None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 class Shipper:

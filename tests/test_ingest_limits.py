@@ -103,10 +103,17 @@ def test_seconds_until_reset():
 # ---- the agent ---------------------------------------------------------------
 
 def test_retry_after_parsing():
+    from datetime import timedelta
+    from email.utils import format_datetime
+
     assert parse_retry_after("7") == 7.0
     assert parse_retry_after(None) is None
-    assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") is None
     assert parse_retry_after("-1") is None
+    assert parse_retry_after("not-a-date") is None
+    # HTTP-date form (RFC 9110): a past date means retry now, never negative.
+    assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0
+    soon = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120))
+    assert 110 < parse_retry_after(soon) <= 120
 
 
 def test_agent_holds_lines_and_waits_retry_after(tmp_path):

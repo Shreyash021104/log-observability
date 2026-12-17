@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-17
+
+### Added
+- **Ingest usage and limits.** A dashboard panel shows lines sent today and per
+  minute for the last hour for every ingest key (and keyless senders), with
+  how many batches were throttled. `GET /api/usage` (read-key protected).
+- **Per-key rate limits and daily quotas.** Set from the panel or
+  `PUT /api/keys/{id}/limits`. Rate limit is a token bucket of 10 seconds;
+  quota counts lines per UTC day. Over a limit the ingest API answers 429
+  with `Retry-After` and stores nothing from that batch. Enforced in Redis
+  with one Lua script, so several ingest processes share one limit.
+- `OPEN_INGEST_RATE_LIMIT` and `OPEN_INGEST_DAILY_QUOTA` for senders without a
+  key while ingest is open.
+- **Quota warnings.** The alerter sends one message at 80% and one at 100% of
+  a key's daily quota, once per day, and records them in alert history.
+
+### Changed
+- The agent honours `Retry-After` on 429 (capped at 5 minutes) instead of the
+  normal backoff, and still never drops the held lines.
+- `api_keys` gains `rate_limit` and `daily_quota` columns (added on startup,
+  NULL = no limit, so upgrades change nothing).
+
 ## [1.5.0] - 2026-12-16
 
 ### Added

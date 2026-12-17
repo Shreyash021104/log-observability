@@ -22,20 +22,20 @@ Honest position: all three are far more capable. LogScope wins only on simplicit
 
 ## Business model
 
-Open source (MIT). No paid tier today. Running cost for a user is one Postgres and one Redis; there are no paid APIs. Disk is the cost that grows: measured about 430 bytes per log line including the full-text index (12,929 demo lines = 5.5 MB, 2026-12-14), so 1 million lines a day kept for 7 days is roughly 3 GB. Retention caps it. CPU for parsing is small: one core parses about 43,000 nginx or 77,000 plain-text lines per second (measured 2026-12-16). A hosted version is possible later but not planned.
+Open source (MIT). No paid tier today. Running cost for a user is one Postgres and one Redis; there are no paid APIs. Disk is the cost that grows: measured about 430 bytes per log line including the full-text index (12,929 demo lines = 5.5 MB, 2026-12-14), so 1 million lines a day kept for 7 days is roughly 3 GB. Retention caps it, and since v1.6.0 a per-key daily quota caps what any one sender can add in a day (Datadog recommends daily quotas for exactly this: a developer switching to debug logging). CPU for parsing is small: one core parses about 43,000 nginx or 77,000 plain-text lines per second (measured 2026-12-16). A hosted version is possible later but not planned.
 
 ## Leadership status
 
-| Seat | Status (2026-12-16 18:10 IST) | Top risk |
+| Seat | Status (2026-12-17 10:10 IST) | Top risk |
 |---|---|---|
-| CEO | v1.5.0: ship any log file; LAUNCH.md drafted; 0 stars, 0 forks | No release yet, so launch posts cannot point at a version |
-| CPO | Agent reads JSON, Docker, logfmt, nginx, syslog and plain text; tracebacks are one log; preview panel | One format per agent process; no custom patterns |
-| CTO | 151 tests pass; non-JSON lines no longer skipped; joined records commit offsets only after their last line | Single indexer; no whole-pipeline throughput number |
-| CISO | Raw ingest capped at 5 MB and behind the ingest-key lock; preview behind the read-key lock; no known vulnerable deps | No per-key rate limit; no TLS of our own |
-| COO | CI checks nginx and Python text logs become searchable in compose; version fixed to 1.5.0 | No tagged release, no image publishing |
-| CMO | LAUNCH.md drafts for Show HN, r/selfhosted, X, LinkedIn; new README section and screenshot | Second subreddit's rule unverified |
-| CFO | Parsing measured: 43k nginx, 61k JSON, 77k text lines/s per core; 378 bytes per line on disk | One key can still flood ingest |
-| GC | Launch drafts quote Show HN and r/selfhosted rules from source and carry the AI-label note | Name conflict with Novel Bits "LogScope" |
+| CEO | v1.6.0: see and cap each sender; 0 stars, 0 forks; 3 good first issues open | No release yet, so launch posts cannot point at a version |
+| CPO | Usage panel answers "who is sending all this?" with per-minute sparklines and quota meters | No live tail; one format per agent process |
+| CTO | 166 tests pass; limits checked and counted in one Redis Lua script; agent honours Retry-After | Single indexer; no whole-pipeline throughput number |
+| CISO | Per-key rate limits and daily quotas, 429 + Retry-After, nothing stored from refused batches; no known vulnerable deps | No TLS of our own; Dependabot PRs unreviewed |
+| COO | Compose CI now checks usage counting and a keyless 429; version 1.6.0 | No tagged release, no image publishing |
+| CMO | New README section with a real screenshot; comparison row sourced from Loki docs | Live tail still missing; launch drafts wait on Shreyash |
+| CFO | Limiter costs about 0.14 ms per batch; quota warnings at 80% and 100% | Disk per line (378 B) means a DEBUG flood costs about 33 GB/day without a quota |
+| GC | Read keys see sender names only, never key prefixes | Name conflict with Novel Bits "LogScope" |
 
 ## Roadmap (prioritized)
 
@@ -47,13 +47,14 @@ Open source (MIT). No paid tier today. Running cost for a user is one Postgres a
 6. [x] Log detail drawer: fields with ＋/− filters, context lines, whole-trace view, shareable links, field filters in alert rules [CPO] (2026-12-16)
 7. [x] Ship any log file: JSON/Docker/logfmt/nginx/syslog/text parsers, multiline stack traces, raw-text ingest, preview panel [CPO/CTO] (2026-12-16)
 8. [ ] Load test: sustained logs/second on a laptop, published in README [CTO/CFO]
-9. [ ] Live tail mode in the explorer [CMO]
+9. [ ] Live tail mode in the explorer [CMO] (next)
 10. [ ] Alert notifications: recovery message and per-rule templates [CPO]
 11. [ ] Container image publishing workflow (GHCR) [COO]
 12. [x] LAUNCH.md drafts [CMO] (2026-12-16)
-13. [ ] Per-key ingest rate limits so one sender cannot fill the disk [CISO/CFO] (next)
+13. [x] Per-key ingest rate limits and daily quotas with a usage panel and quota warnings [CISO/CFO] (2026-12-17)
 14. [ ] "Open in Jaeger/Tempo" link from a trace ID (configurable URL template) [CPO]
 15. [ ] Custom parse patterns per file (named regex) and several formats in one agent process [CPO]
+16. [ ] Per-service usage and quotas (not just per key), with a "top talkers" view [CPO/CFO]
 
 ## Launch readiness checklist
 
@@ -64,20 +65,20 @@ Open source (MIT). No paid tier today. Running cost for a user is one Postgres a
 - [x] README as landing page: pitch, real demo, usage, comparison with sources [CPO/CMO] (comparison table added 2026-12-15)
 - [x] SECURITY.md, Dependabot, least-privilege CI token, no secrets in repo, known vulnerabilities fixed [CISO]
 - [x] Branch protection on main requiring CI status checks only (no required reviews) [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md (done 2026-12-16), issue and PR templates (done 2026-12-14), 3-5 good first issues [COO/CMO]
-- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG at 1.4.0; release needs Shreyash's approval)
+- [x] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, 3 good first issues (#17, #18, #19, opened 2026-12-17) [COO/CMO]
+- [ ] Semver tagged GitHub release with CHANGELOG.md [COO] (CHANGELOG at 1.6.0; release needs Shreyash's approval)
 - [ ] Package or container publishing workflow prepared [COO]
-- [ ] Cost and business model section with real numbers [CFO] (bytes per log measured: 378 on 200k rows; parse speed measured; whole-pipeline throughput pending)
+- [ ] Cost and business model section with real numbers [CFO] (bytes per log measured: 378 on 200k rows; parse speed and limiter cost measured; per-key quotas cap the worst case; whole-pipeline throughput pending)
 - [ ] Repo description, homepage and topics set via the API [CMO] (homepage missing)
 - [x] LAUNCH.md drafted per the social post rules [CMO] (2026-12-16; second subreddit rule must be checked by Shreyash)
 
-Launch ready: **no** (9 of 13).
+Launch ready: **no** (10 of 13).
 
 ## Open decisions for Shreyash
 
 - **Name.** "LogScope" is also the name of a firmware log viewer by Novel Bits ([docs](https://docs.novelbits.io/logscope/features/log-viewer/)). Keep it, or rename? (The Python package is already called `logpipe`.)
 - **Homepage URL** for the repo, if any.
-- **First release:** approve tagging v1.5.0 as the first GitHub release.
+- **First release:** approve tagging v1.6.0 as the first GitHub release.
 - **Launch posts:** rewrite the LAUNCH.md drafts in your own words; pick the second subreddit after reading its rules.
 - **Dependabot PRs #2 to #9** (opened 2026-12-09): review and merge or close them; the team does not merge PRs it did not open.
 
@@ -109,6 +110,11 @@ Launch ready: **no** (9 of 13).
 - r/selfhosted rules (wiki via a mirror): https://axebps-redlib.hf.space/r/selfhosted/wiki/rules
 - awesome-sysadmin Log Management: https://sysadmin.awesome-selfhosted.net/tags/log-management.html
 
+- Grafana Loki rate limits (429 rate_limited, per-tenant ingestion_rate_mb): https://grafana.com/docs/loki/latest/operations/request-validation-rate-limits/
+- Datadog index daily quota and warning threshold: https://docs.datadoghq.com/logs/log_configuration/indexes/?lang_pref=en
+- Datadog log management best practices (daily quotas, alert at 80%): https://docs.datadoghq.com/logs/guide/best-practices-for-log-management/
+- pip-audit result 2026-12-17: no known vulnerabilities
+
 ## Decision Log
 
 - **2026-12-09: Branch protection.** Shreyash approved running this repo without required PR approvals (approving review count 0) while keeping the required CI status checks.
@@ -117,3 +123,4 @@ Launch ready: **no** (9 of 13).
 - **2026-12-15 10:10 IST: API keys.** Per-scope ingest and read keys with a dashboard panel, hashed at rest, revocable, lock-on-first-key so upgrades break nothing (CISO/GC), with the agent fixed to hold lines on 401/403 (CTO blocker). Bundled the sourced README comparison table (CMO). CPO's log detail drawer is next. [Minutes](meetings/2026-12-15-1010.md)
 - **2026-12-16 02:10 IST: Log detail drawer.** Click a log to see its fields (＋/− filters), the lines around it, and its whole trace across services; explorer state is a shareable link; alert rules accept field filters (CPO). CFO's index cost concern settled by measurement (41 bytes per line, 14.5 ms to 0.2 ms). Bundled CODE_OF_CONDUCT.md. CMO's LAUNCH.md is next. [Minutes](meetings/2026-12-16-0210.md)
 - **2026-12-16 18:10 IST: Ship any log file.** The agent now parses JSON from common loggers, Docker, logfmt, nginx, syslog and plain text, joins stack traces, and no longer skips non-JSON lines (CTO correctness blocker, CPO roadmap); raw-text ingest and an "Add a log source" preview panel. Bundled LAUNCH.md (CMO/GC) and the version fix (COO). CMO's live tail and CISO's rate limits waited; rate limits are next. [Minutes](meetings/2026-12-16-1810.md)
+- **2026-12-17 10:10 IST: Ingest usage and limits.** Per-key rate limits (lines/s, 10 s burst) and daily quotas, 429 + Retry-After with nothing stored, agent honours Retry-After, usage panel with per-minute sparklines, quota warnings at 80% and 100% (CISO/CFO, after two deferrals). Bundled compose CI check, README section and 3 good first issues (COO/CMO). CMO's live tail is next. [Minutes](meetings/2026-12-17-1010.md)

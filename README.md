@@ -2,7 +2,8 @@
 
 Self-hosted logs and alerts on just Postgres and Redis: ship any log file
 (JSON, Docker, nginx, syslog or plain text), search it, turn any search into an
-alert, and keep disk use bounded with day-by-day retention.
+alert, cap what each sender may send, and keep disk use bounded with
+day-by-day retention.
 
 ## Quick start (one command, no API keys)
 
@@ -271,6 +272,56 @@ How it behaves:
   it answers 503, which the agent retries.
 - Keys travel in a header, so put TLS in front of any port you expose.
 
+## See who sends what, and cap it (ingest limits)
+
+The **Ingest usage and limits** panel shows, for every ingest key (and for
+keyless senders while ingest is open), how many lines it sent today and in each
+of the last 60 minutes, and how often it was throttled. Click **Set limits** on
+a key to give it:
+
+- a **rate limit** in lines per second. It is a token bucket that holds 10
+  seconds' worth, so a burst (a crash dumping a stack trace) passes and a
+  sustained flood is slowed down;
+- a **daily quota** in lines per UTC day, so a service someone left on DEBUG
+  cannot fill the disk overnight.
+
+<p align="center">
+  <img src="docs/ingest-limits.png" alt="Ingest usage and limits panel: totals for today and the last hour, throttled batches, time until quotas reset, and a table of senders with a per-minute sparkline, quota meter at 400 of 500, rate limit 20/s, throttled counts and Set limits buttons" width="100%" />
+  <br>
+  <em>Real screenshot from a local run: the "nightly batch job" key has a 20 lines/s limit and a 500-line quota and was throttled 9 times.</em>
+</p>
+
+Over a limit, the ingest API refuses the whole batch before storing any of it,
+with `429 Too Many Requests` and a `Retry-After` header:
+
+```text
+$ curl -i -X POST localhost:8081/ingest -H "X-API-Key: lsk_..." --data-binary @batch.ndjson
+HTTP/1.1 429 Too Many Requests
+retry-after: 69044
+{"detail": "daily quota of 500 lines reached (400 used today); resets at 00:00 UTC", "reason": "quota", "retryAfter": 69044}
+```
+
+- **Nothing is lost.** The agent keeps the lines (they stay in the log file on
+  disk), waits as long as `Retry-After` says (at most 5 minutes, then asks
+  again) and sends them once the limit allows. In a local run the demo agent's
+  key was cut to 2 lines/s for 25 seconds; it logged
+  `ingest limit reached (429); holding 100 lines, retrying in 10s`, and after the
+  limit was removed its saved offsets caught up with the files.
+- **One shared counter.** Buckets and counters live in Redis and are checked
+  and updated in one Lua script, so several ingest processes enforce one limit
+  per key. Cost measured on a 2.1 GHz Xeon with local Redis: about 0.14 ms per
+  batch.
+- **Warnings before the wall.** The alerter sends one message at 80% of a
+  quota and one at 100% (or at the first refused batch), to `ALERT_WEBHOOK`,
+  once per key per day. Both show up in alert history.
+- **Keyless senders** can be limited with `OPEN_INGEST_RATE_LIMIT` and
+  `OPEN_INGEST_DAILY_QUOTA` (0 = no limit, the default).
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/usage` | Read key: lines today, per minute for the last hour, throttled count and limits for each sender. Shows key names, never key prefixes |
+| `PUT /api/keys/{id}/limits` | Admin: `{"rate_limit": 20, "daily_quota": 500000}`; `null` or `0` removes a limit. Applies within `KEY_CACHE_SECONDS` |
+
 ## How it compares
 
 All three are far more capable. LogScope is for small teams that already run
@@ -281,6 +332,7 @@ Postgres and want to read the whole system in an afternoon.
 | Storage you run | Postgres + Redis | Object storage or filesystem, Loki's own index | ClickHouse | Its own storage (local disk or object storage) |
 | Query | Web-search syntax (`"exact phrase" -exclude`) | LogQL | Query builder, ClickHouse SQL | SQL, PromQL |
 | Ingest auth | Built-in per-agent ingest keys, revocable | None built in: "You must run an authenticating reverse proxy" ([docs](https://grafana.com/docs/loki/v3.6.x/operations/authentication/)) | Ingestion keys in Cloud and Self-Hosted Enterprise; Community Edition "does not need them" ([docs](https://signoz.io/docs/ingestion/signoz-cloud/keys/)) | Org-level ingestion tokens, ingest-only, can be disabled ([docs](https://openobserve.ai/docs/user-guide/account-administration/identity-and-access-management/ingestion-tokens/)) |
+| Per-sender ingest limits | Per-key lines/second and lines/day, set in the UI, 429 + Retry-After | Per-tenant `ingestion_rate_mb` / `ingestion_burst_size_mb`, 429 `rate_limited` ([docs](https://grafana.com/docs/loki/latest/operations/request-validation-rate-limits/)) | Not checked | Not checked |
 | Alert on a log search | Yes, from any search ([above](#alert-on-any-search)) | Ruler with LogQL rules ([docs](https://grafana.com/docs/loki/latest/alert/)) | Log-based alerts ([docs](https://signoz.io/docs/alerts-management/log-based-alerts)) | Scheduled alerts ([docs](https://openobserve.ai/docs/user-guide/analytics/alerts/scheduled-alerts/)) |
 | Retention default | Forever; 7 days in compose | Forever unless enabled ([docs](https://grafana.com/docs/loki/latest/operations/storage/retention/)) | Configurable | 3650 days ([docs](https://openobserve.ai/docs/administration/configuration/environment-variables/)) |
 | Metrics and traces | No (logs only) | Via Grafana stack | Yes | Yes |

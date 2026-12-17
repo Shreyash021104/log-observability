@@ -110,6 +110,24 @@ jobs:
           print('auth ok:', a)
           "
 
+      - name: Check live tail streams new logs as they arrive
+        run: |
+          curl -sN --max-time 8 "http://127.0.0.1:8080/api/tail?backlog=0" > tail.txt || true
+          head -c 400 tail.txt; echo
+          python3 -c "
+          import json
+          ev, events = 'message', []
+          for line in open('tail.txt'):
+              line = line.rstrip()
+              if line.startswith('event:'): ev = line[6:].strip()
+              elif line.startswith('data:'): events.append((ev, json.loads(line[5:])))
+          kinds = [e for e, _ in events]
+          new = sum(len(d['logs']) for e, d in events if e == 'logs')
+          assert kinds and kinds[0] == 'hello', kinds
+          assert new > 0, 'no new logs streamed in 8 seconds'
+          print('live tail ok:', new, 'new lines in 8 s')
+          "
+
       - name: Check ingest usage is counted, and a keyless quota is enforced
         run: |
           curl -fsS http://127.0.0.1:8080/api/usage | python3 -c "
